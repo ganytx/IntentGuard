@@ -1,0 +1,31 @@
+# Gradle & Kotlin caches
+.gradle/
+.kotlin/
+build/
+app/build/
+
+# Local environment config
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.iws
+*.ipr
+
+# Generated APKs & signing artifacts
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+
+# Captures & logs
+captures/
+*.hprof
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db

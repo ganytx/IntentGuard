@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">净流</string>
+    <string name="accessibility_service_label">净流 · 注意力过滤</string>
+    <string name="accessibility_service_description">在你使用 B 站等视频应用时读取可见卡片文本与坐标，对低质量或偏离当前目标的内容覆盖柔和雾层；不会读取聊天或支付信息。</string>
+</resources>
