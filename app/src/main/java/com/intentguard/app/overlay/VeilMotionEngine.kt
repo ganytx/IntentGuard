@@ -9,16 +9,18 @@ import kotlin.math.exp
  * 纯 Kotlin 刚体追踪、无裁切几何重构与速度自适应视觉引擎（可独立 100% 单元测试）。
  *
  * 核心工程与手感原则：
- * 1. 无裁切几何重构：Android Accessibility getBoundsInScreen() 会把进出视口上下边缘的卡片裁扁。
- *    引擎维护每张卡片的完整高度及双列标准高度中位数，将贴顶/贴底的半截卡片还原为真实完整矩形，
- *    再交由 Canvas.clipRect(clipTop, clipBottom) 刀切裁剪——彻底消除进出屏幕时的截断、缩高与跳变。
- * 2. 单刚体共享位移（World Y）：所有遮罩共享同一套刚体垂直偏移，杜绝多卡各自低通滤波产生的错帧拉扯。
- * 3. 自适应低延迟零过冲追踪：动态测量真实 IPC 步进间隔（8ms~45ms），仅在连续同向滑动时做有界前瞻，
- *    一旦收到 dy==0 或方向反转立刻刹停归零，既熨平跨进程阶梯又绝不回弹晃动。
+ * 1. 双裁剪域分离（RecyclerView 几何裁剪 vs 视觉 Chrome 裁剪）：
+ *    Android AccessibilityNodeInfo.getBoundsInScreen() 仅在 RecyclerView 边缘发生几何截短。
+ *    引擎将几何裁剪判定与视觉 Canvas.clipRect 解耦，并对已完整见过的卡片永久锁定精确高度，
+ *    彻底根治贴顶/贴底卡片在进出屏幕时的高度误拉伸、跳变与抖动。
+ * 2. 单刚体共享位移（World Y）：所有遮罩共享同一套刚体垂直偏移，滚动中严禁对已锁定卡片做
+ *    零碎逐卡纠偏，杜绝多卡相对抖动与拉扯。
+ * 3. 低延迟相位补偿 + 零过冲刹停：紧密临界阻尼（tau 4.5~9.5ms）配合有界速度前瞻，
+ *    将跟手滑移压至极低；收到 dy==0 或方向反转瞬间归零刹停，绝不回弹晃动。
  * 4. 动静呼吸（Velocity-Adaptive Optical Breathing）：
- *    - 静止与正常慢/中速浏览：遮罩 100% 稳固贴合；
+ *    - 静止与正常浏览：遮罩 100% 稳固贴合；
  *    - 开始滑动时标签文字先柔和隐退，消除文字相对封面的游标微颤；
- *    - 仅在高速甩屏（fling）时柔和淡出，减速瞬间已在精准坐标上丝滑浮现，杜绝高速滞后拖影。
+ *    - 仅在高速甩屏（fling）时柔和淡出，减速瞬间在精准坐标上丝滑浮现。
  */
 class VeilMotionEngine(
     private val density: Float
@@ -56,6 +58,8 @@ class VeilMotionEngine(
         val cards: List<RenderCard>,
         val clipTop: Float,
         val clipBottom: Float,
+        val clipLeft: Float = 0f,
+        val clipRight: Float = 0f,
         val speedDpPerSec: Float,
         val needsNextFrame: Boolean
     )
@@ -88,13 +92,16 @@ class VeilMotionEngine(
     private var lastSampleMs: Long = 0L
     private var emaStepIntervalMs: Float = 14f
     private var consecutiveZeroTicks: Int = 0
+    private var consecutiveSameSignSteps: Int = 0
     private var lastSlowEnoughSinceMs: Long = 0L
 
-    // Dynamic viewport clip bounds (tracks collapsing/expanding top search bar cleanly)
+    // Dynamic viewport clip bounds (tracks collapsing/expanding top search bar & target window horizontally)
     private var targetClipTop: Float = 0f
     private var targetClipBottom: Float = 0f
     private var renderClipTop: Float = 0f
     private var renderClipBottom: Float = 0f
+    private var clipLeftPx: Float = 0f
+    private var clipRightPx: Float = 0f
     private var clipInitialized: Boolean = false
 
     // Optical breathing envelopes
@@ -103,16 +110,33 @@ class VeilMotionEngine(
     private var lastStepMs: Long = 0L
 
     // Tuned optical & motion constants
-    private val enterDurationMs = 150f
-    private val exitDurationMs = 115f
-    private val labelFadeStartDpPerSec = 140f
-    private val labelFadeEndDpPerSec = 360f
-    private val flingFadeStartDpPerSec = 720f
-    private val flingFadeEndDpPerSec = 1420f
-    private val maxExtrapolatePx = 14f * density
+    private val enterDurationMs = 130f
+    private val exitDurationMs = 110f
+    private val labelFadeStartDpPerSec = 130f
+    private val labelFadeEndDpPerSec = 340f
+    private val flingFadeStartDpPerSec = 760f
+    private val flingFadeEndDpPerSec = 1480f
+    private val maxExtrapolatePx = 7.2f * (density / 3.5f).coerceIn(0.6f, 1.35f) * 1f
     private val clipEdgeTolerancePx = 12f
 
     fun currentWorldY(): Float = targetWorldY
+
+    fun hasKnownCanonicalHeight(cardKey: String): Boolean = canonicalHeightsByKey.containsKey(cardKey)
+
+    fun resetHeightMemory() {
+        canonicalHeightsByKey.clear()
+        recentTwoColHeights.clear()
+    }
+
+    fun setHorizontalClip(left: Int, right: Int) {
+        if (right > left) {
+            clipLeftPx = left.toFloat()
+            clipRightPx = right.toFloat()
+        } else {
+            clipLeftPx = 0f
+            clipRightPx = 0f
+        }
+    }
 
     fun canonicalTwoColHeight(fallbackWidthPx: Float): Float {
         if (recentTwoColHeights.isEmpty()) {
@@ -124,6 +148,8 @@ class VeilMotionEngine(
 
     /**
      * 将被 RecyclerView 上下边裁切的矩形还原为完整未裁切卡片矩形。
+     * 注意：recyclerClipTop / recyclerClipBottom 用于判断节点是否真正被 RecyclerView 裁短，
+     * 避免视觉 Chrome 裁剪线位于 RecyclerView 下方时误判未裁切卡片为“已裁切”而错误拉伸高度！
      */
     fun reconstructUnclippedBounds(
         left: Float,
@@ -133,18 +159,22 @@ class VeilMotionEngine(
         cardKey: String,
         isTwoCol: Boolean,
         clipTop: Int,
-        clipBottom: Int
+        clipBottom: Int,
+        recyclerClipTop: Int = clipTop,
+        recyclerClipBottom: Int = clipBottom
     ): UnclippedRect {
         val rawW = (right - left).coerceAtLeast(0f)
         val rawH = (bottom - top).coerceAtLeast(0f)
-        val hasClip = clipBottom > clipTop + 80
-        val clippedTop = hasClip && top <= clipTop + clipEdgeTolerancePx
-        val clippedBottom = hasClip && bottom >= clipBottom - clipEdgeTolerancePx
+        val effTop = if (recyclerClipBottom > recyclerClipTop + 80) recyclerClipTop else clipTop
+        val effBottom = if (recyclerClipBottom > recyclerClipTop + 80) recyclerClipBottom else clipBottom
+        val hasClip = effBottom > effTop + 80
+        val clippedTop = hasClip && top <= effTop + clipEdgeTolerancePx
+        val clippedBottom = hasClip && bottom >= effBottom - clipEdgeTolerancePx
 
         if (!clippedTop && !clippedBottom) {
-            if (rawH >= 80f * density) {
+            if (rawH >= 75f * density) {
                 canonicalHeightsByKey[cardKey] = rawH
-                if (canonicalHeightsByKey.size > 120) {
+                if (canonicalHeightsByKey.size > 160) {
                     val firstKey = canonicalHeightsByKey.keys.firstOrNull()
                     if (firstKey != null) canonicalHeightsByKey.remove(firstKey)
                 }
@@ -156,10 +186,11 @@ class VeilMotionEngine(
             return UnclippedRect(left, top, right, bottom, clippedTop = false, clippedBottom = false)
         }
 
-        val expectedH = canonicalHeightsByKey[cardKey]
+        val knownExactH = canonicalHeightsByKey[cardKey]
+        val expectedH = knownExactH
             ?: if (isTwoCol) canonicalTwoColHeight(rawW) else rawH
 
-        if (clippedTop && !clippedBottom && rawH < expectedH - 8f) {
+        if (clippedTop && !clippedBottom && rawH < expectedH - 6f) {
             return UnclippedRect(
                 left = left,
                 top = bottom - expectedH,
@@ -170,7 +201,7 @@ class VeilMotionEngine(
             )
         }
 
-        if (clippedBottom && !clippedTop && rawH < expectedH - 8f) {
+        if (clippedBottom && !clippedTop && rawH < expectedH - 6f) {
             return UnclippedRect(
                 left = left,
                 top = top,
@@ -185,7 +216,7 @@ class VeilMotionEngine(
     }
 
     /**
-     * 刚体步进：由专用追踪线程以 ~120Hz 推入单锚点测得的 Δy 与实时视口裁剪线。
+     * 刚体步进：由专用追踪线程以 ~120Hz 推入多锚点中位数测得的 Δy 与实时视口裁剪线。
      * 所有卡片同步按同一 worldY 平移，零相对错位。
      */
     fun applyRigidStep(
@@ -203,28 +234,33 @@ class VeilMotionEngine(
             } else {
                 14f
             }
-            emaStepIntervalMs = (emaStepIntervalMs * 0.72f + dt * 0.28f).coerceIn(7f, 45f)
+            emaStepIntervalMs = (emaStepIntervalMs * 0.72f + dt * 0.28f).coerceIn(7f, 42f)
             val instVel = rigidDy / dt
             val wasIdle = lastNonZeroSampleMs == 0L || (nowMs - lastNonZeroSampleMs) > stopTimeoutMs()
             // Instant zeroing on sign reversal prevents ANY reverse bounce!
-            smoothVelocityPxPerMs = when {
-                instVel * smoothVelocityPxPerMs < 0f -> 0f
-                wasIdle -> instVel * 0.65f
-                else -> smoothVelocityPxPerMs * 0.45f + instVel * 0.55f
+            if (instVel * smoothVelocityPxPerMs < 0f) {
+                smoothVelocityPxPerMs = 0f
+                consecutiveSameSignSteps = 0
+            } else if (wasIdle) {
+                smoothVelocityPxPerMs = instVel * 0.65f
+                consecutiveSameSignSteps = 1
+            } else {
+                smoothVelocityPxPerMs = smoothVelocityPxPerMs * 0.42f + instVel * 0.58f
+                consecutiveSameSignSteps = (consecutiveSameSignSteps + 1).coerceAtMost(20)
             }
             targetWorldY += rigidDy
             lastNonZeroSampleMs = nowMs
             consecutiveZeroTicks = 0
         } else {
             consecutiveZeroTicks = (consecutiveZeroTicks + 1).coerceAtMost(30)
-            // Time-based stop detection (independent of 7ms poll rate vs 60Hz/90Hz/120Hz display refresh!)
             if (lastNonZeroSampleMs > 0L && (nowMs - lastNonZeroSampleMs) > stopTimeoutMs()) {
                 smoothVelocityPxPerMs = 0f
+                consecutiveSameSignSteps = 0
             }
         }
     }
 
-    private fun stopTimeoutMs(): Float = (emaStepIntervalMs * 1.45f + 10f).coerceIn(26f, 68f)
+    private fun stopTimeoutMs(): Float = (emaStepIntervalMs * 1.45f + 10f).coerceIn(24f, 64f)
 
     /**
      * 原子同步可见遮罩集合（已由追踪线程统一对齐至同一时刻 t_now，且已还原无裁切边界）。
@@ -234,7 +270,8 @@ class VeilMotionEngine(
         viewportClipTop: Int,
         viewportClipBottom: Int,
         nowMs: Long,
-        allowIndividualCorrection: Boolean = true
+        allowIndividualCorrection: Boolean = true,
+        isActivelyScrolling: Boolean = false
     ) {
         updateClipTarget(viewportClipTop, viewportClipBottom)
 
@@ -275,7 +312,6 @@ class VeilMotionEngine(
             } else {
                 existing.card = card
                 existing.verdict = verdict
-                // Cancel exit smoothly if card reappeared within exit fade window
                 if (existing.exitStartMs >= 0L) {
                     existing.exitStartMs = -1L
                 }
@@ -295,21 +331,26 @@ class VeilMotionEngine(
                     val diffLeft = abs(nl - curScreenLeft)
                     val diffRight = abs(nr - curScreenRight)
 
-                    // Ignore sub-2.5px noise when stationary; smoothly absorb medium corrections without snapping!
-                    val minNoise = if (abs(smoothVelocityPxPerMs) < 0.04f) 2.5f else 0.5f
-                    if (diffTop >= minNoise || diffBot >= minNoise || diffLeft >= minNoise || diffRight >= minNoise) {
+                    // During active scrolling, keep rigid-body lockstep and ignore small <12px IPC jitter
+                    // so individual cards NEVER twitch relative to each other!
+                    val minNoise = when {
+                        isActivelyScrolling -> 12f
+                        abs(smoothVelocityPxPerMs) < 0.04f -> 2.0f
+                        else -> 4.0f
+                    }
+                    if (diffTop >= minNoise || diffBot >= minNoise || diffLeft >= 3.5f || diffRight >= 3.5f) {
                         existing.baseLeft = nl
                         existing.baseTop = newBaseTop
                         existing.baseRight = nr
                         existing.baseBottom = newBaseBottom
 
-                        if (diffTop < 140f && diffBot < 140f) {
+                        if (diffTop < 150f && diffBot < 150f && diffLeft < 80f && diffRight < 80f) {
                             existing.corrLeft = (curScreenLeft - nl).coerceIn(-48f, 48f)
                             existing.corrTop = (curScreenTop - targetScreenTop).coerceIn(-72f, 72f)
                             existing.corrRight = (curScreenRight - nr).coerceIn(-48f, 48f)
                             existing.corrBottom = (curScreenBottom - targetScreenBottom).coerceIn(-72f, 72f)
                         } else {
-                            // Large layout jump (e.g. pull-to-refresh): teleport directly
+                            // Large layout jump (e.g. pull-to-refresh or sheet expand): teleport directly
                             existing.corrLeft = 0f
                             existing.corrTop = 0f
                             existing.corrRight = 0f
@@ -338,10 +379,13 @@ class VeilMotionEngine(
         lastNonZeroSampleMs = 0L
         lastSampleMs = 0L
         consecutiveZeroTicks = 0
+        consecutiveSameSignSteps = 0
         labelBreath = 1f
         veilBreath = 1f
         lastStepMs = 0L
         clipInitialized = false
+        clipLeftPx = 0f
+        clipRightPx = 0f
     }
 
     fun hasActiveEntries(): Boolean = entries.isNotEmpty()
@@ -359,56 +403,57 @@ class VeilMotionEngine(
 
         var needsNextFrame = false
 
-        // 1. Decay velocity promptly once elapsed time exceeds real step interval (zero mid-scroll dropout & zero stop bounce!)
+        // 1. Decay velocity promptly once elapsed time exceeds real step interval
         val sampleAgeMs = if (lastNonZeroSampleMs > 0L) (nowMs - lastNonZeroSampleMs).coerceAtLeast(0L).toFloat() else 9999f
         val staleThresholdMs = stopTimeoutMs()
         if (sampleAgeMs > staleThresholdMs) {
-            smoothVelocityPxPerMs *= exp((-dtMs / 15f).toDouble()).toFloat()
+            smoothVelocityPxPerMs *= exp((-dtMs / 13f).toDouble()).toFloat()
             if (abs(smoothVelocityPxPerMs) < 0.025f) {
                 smoothVelocityPxPerMs = 0f
+                consecutiveSameSignSteps = 0
             } else {
                 needsNextFrame = true
             }
         }
 
-        // 2. Continuous monotonic inter-sample lead (smoothly saturates & decays with velocity — NEVER jumps backward!)
-        val maxLeadAgeMs = (emaStepIntervalMs * 0.65f).coerceIn(5f, 16f)
+        // 2. Bounded phase-compensated inter-sample lead (strictly <= 7.2px on 3.5x so sudden stops NEVER overshoot > 8px!)
+        val maxLeadAgeMs = (emaStepIntervalMs * 0.50f).coerceIn(4f, 12f)
         val clampedLeadAge = sampleAgeMs.coerceAtMost(maxLeadAgeMs)
-        val leadPx = if (abs(smoothVelocityPxPerMs) > 0.12f) {
-            (smoothVelocityPxPerMs * clampedLeadAge * 0.45f).coerceIn(-maxExtrapolatePx, maxExtrapolatePx)
+        val leadGain = if (consecutiveSameSignSteps >= 2) 0.48f else 0.25f
+        val leadPx = if (abs(smoothVelocityPxPerMs) > 0.10f) {
+            (smoothVelocityPxPerMs * clampedLeadAge * leadGain).coerceIn(-maxExtrapolatePx, maxExtrapolatePx)
         } else {
             0f
         }
         val desiredWorldY = targetWorldY + leadPx
 
-        // 3. Tight critically-damped tracking (8..18ms adaptive tau — eliminates both coarse stepping & 28ms lag!)
+        // 3. Tight critically-damped tracking (4.5..9.5ms adaptive tau — cuts visual drag lag dramatically!)
         val dyToDesired = desiredWorldY - renderWorldY
         if (abs(dyToDesired) > 720f * density / 3f) {
             renderWorldY = targetWorldY
-        } else if (abs(dyToDesired) > 0.35f) {
+        } else if (abs(dyToDesired) > 0.25f) {
             val tauMs = if (smoothVelocityPxPerMs == 0f) {
-                10f
+                6.5f
             } else {
-                (emaStepIntervalMs * 0.58f).coerceIn(8f, 18f)
+                (emaStepIntervalMs * 0.38f).coerceIn(4.5f, 9.5f)
             }
-            val alpha = (1f - exp((-dtMs / tauMs).toDouble()).toFloat()).coerceIn(0.14f, 0.92f)
+            val alpha = (1f - exp((-dtMs / tauMs).toDouble()).toFloat()).coerceIn(0.24f, 0.96f)
             renderWorldY += dyToDesired * alpha
             needsNextFrame = true
         } else {
             renderWorldY = desiredWorldY
         }
 
-        // If renderWorldY still hasn't settled onto targetWorldY, keep animating
-        if (abs(targetWorldY - renderWorldY) > 0.35f || abs(smoothVelocityPxPerMs) > 0.025f) {
+        if (abs(targetWorldY - renderWorldY) > 0.25f || abs(smoothVelocityPxPerMs) > 0.025f) {
             needsNextFrame = true
         }
 
-        // 4. Smooth live viewport clip (follows collapsing/expanding Bilibili search bar with zero tearing)
+        // 4. Crisp live viewport clip (follows collapsing/expanding top bar in near real time)
         if (clipInitialized) {
             val dClipTop = targetClipTop - renderClipTop
             val dClipBot = targetClipBottom - renderClipBottom
             if (abs(dClipTop) > 0.5f || abs(dClipBot) > 0.5f) {
-                val clipAlpha = (1f - exp((-dtMs / 10f).toDouble()).toFloat()).coerceIn(0.25f, 0.95f)
+                val clipAlpha = (1f - exp((-dtMs / 6.5f).toDouble()).toFloat()).coerceIn(0.38f, 0.96f)
                 renderClipTop = if (abs(dClipTop) > 0.5f) renderClipTop + dClipTop * clipAlpha else targetClipTop
                 renderClipBottom = if (abs(dClipBot) > 0.5f) renderClipBottom + dClipBot * clipAlpha else targetClipBottom
                 needsNextFrame = true
@@ -419,12 +464,10 @@ class VeilMotionEngine(
         }
 
         // 5. Velocity-Adaptive Optical Breathing
-        // Combine tracked velocity and current render velocity for responsive, jitter-free transitions
         val speedDpPerSec = (abs(smoothVelocityPxPerMs) * 1000f) / density.coerceAtLeast(1f)
 
         val targetLabelBreath = if (speedDpPerSec <= labelFadeStartDpPerSec) {
             if (lastSlowEnoughSinceMs == 0L) lastSlowEnoughSinceMs = nowMs
-            // Wait 75ms of calm before re-blooming text so micro-adjustments never flash labels
             if (nowMs - lastSlowEnoughSinceMs >= 75L) 1f else labelBreath
         } else {
             lastSlowEnoughSinceMs = 0L
@@ -432,7 +475,7 @@ class VeilMotionEngine(
             1f - smoothstep(t)
         }
 
-        val labelTau = if (targetLabelBreath < labelBreath) 38f else 85f
+        val labelTau = if (targetLabelBreath < labelBreath) 34f else 82f
         val dLabel = targetLabelBreath - labelBreath
         if (abs(dLabel) > 0.008f) {
             labelBreath += dLabel * (1f - exp((-dtMs / labelTau).toDouble()).toFloat())
@@ -441,14 +484,13 @@ class VeilMotionEngine(
             labelBreath = targetLabelBreath
         }
 
-        // Surface stays 100% solid throughout normal browsing; dissolves gracefully ONLY during true fast flings
         val targetVeilBreath = if (speedDpPerSec <= flingFadeStartDpPerSec) {
             1f
         } else {
             val t = ((speedDpPerSec - flingFadeStartDpPerSec) / (flingFadeEndDpPerSec - flingFadeStartDpPerSec)).coerceIn(0f, 1f)
             1f - smoothstep(t)
         }
-        val veilTau = if (targetVeilBreath < veilBreath) 52f else 68f
+        val veilTau = if (targetVeilBreath < veilBreath) 50f else 64f
         val dVeil = targetVeilBreath - veilBreath
         if (abs(dVeil) > 0.008f) {
             veilBreath += dVeil * (1f - exp((-dtMs / veilTau).toDouble()).toFloat())
@@ -458,7 +500,7 @@ class VeilMotionEngine(
         }
 
         // 6. Emit cards & decay micro-corrections + enter/exit envelopes
-        val corrDecay = exp((-dtMs / 40f).toDouble()).toFloat()
+        val corrDecay = exp((-dtMs / 36f).toDouble()).toFloat()
         val out = ArrayList<RenderCard>(entries.size)
         val toRemove = ArrayList<String>()
 
@@ -500,7 +542,6 @@ class VeilMotionEngine(
             val screenRight = entry.baseRight + entry.corrRight
             val screenBottom = entry.baseBottom + renderWorldY + entry.corrBottom
 
-            // Drop exited or far-offscreen cards cleanly
             if (clipInitialized && renderClipBottom > renderClipTop) {
                 if (screenBottom <= renderClipTop - 8f || screenTop >= renderClipBottom + 8f) {
                     if (isExiting) toRemove.add(key)
@@ -533,7 +574,6 @@ class VeilMotionEngine(
             entries.remove(k)
         }
 
-        // Keep requesting frames while waiting for label re-bloom grace timer
         if (lastSlowEnoughSinceMs > 0L && nowMs - lastSlowEnoughSinceMs < 75L && labelBreath < 0.99f) {
             needsNextFrame = true
         }
@@ -542,6 +582,8 @@ class VeilMotionEngine(
             cards = out,
             clipTop = renderClipTop,
             clipBottom = renderClipBottom,
+            clipLeft = clipLeftPx,
+            clipRight = clipRightPx,
             speedDpPerSec = speedDpPerSec,
             needsNextFrame = needsNextFrame
         )

@@ -378,12 +378,13 @@ fun StatusBadgePill(
 }
 
 /**
- * 标准 Apple iOS 底部 Tab Bar（顶部 0.5dp 极细分割线 + 半透明雾白底 + 永不遮挡滚动内容）。
+ * 标准 Apple iOS 底部 Tab Bar（纯浅色统一极性、清晰线性/实心切换、0.5dp 极细分割线）。
  */
 data class DockItem<T>(
     val value: T,
     val label: String,
-    val icon: ImageVector
+    val icon: ImageVector,
+    val selectedIcon: ImageVector = icon
 )
 
 @Composable
@@ -394,6 +395,7 @@ fun <T> AppleTabBar(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -404,12 +406,13 @@ fun <T> AppleTabBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(54.dp),
+                .height(56.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             items.forEach { item ->
                 val active = item.value == selected
-                val tint = if (active) IntentColors.Accent else IntentColors.InkTertiary
+                val tint = if (active) IntentColors.InkPrimary else IntentColors.InkTertiary
+
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -427,7 +430,7 @@ fun <T> AppleTabBar(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Icon(
-                        imageVector = item.icon,
+                        imageVector = if (active) item.selectedIcon else item.icon,
                         contentDescription = item.label,
                         tint = tint,
                         modifier = Modifier.size(22.dp)

@@ -15,21 +15,26 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.BlurOn
+import androidx.compose.material.icons.outlined.BubbleChart
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Waves
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.rounded.BubbleChart
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.intentguard.app.data.model.KnowledgeDomain
 import com.intentguard.app.ui.MainViewModel
 import com.intentguard.app.ui.components.AppleTabBar
 import com.intentguard.app.ui.components.DockItem
@@ -44,7 +49,7 @@ import kotlinx.coroutines.launch
 
 enum class AppTab {
     GUARD,
-    CONSTELLATION,
+    MEMORY_SEA,
     SETTINGS
 }
 
@@ -99,6 +104,7 @@ private fun IntentGuardRoot(
     val settings by viewModel.settings.collectAsState()
     val shouldOpenDebug by openDebugSignal.collectAsState()
     var currentTab by rememberSaveable { mutableStateOf(AppTab.GUARD) }
+    var pendingMemoryDomain by remember { mutableStateOf<KnowledgeDomain?>(null) }
     var showDebugInspector by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(shouldOpenDebug) {
@@ -113,11 +119,28 @@ private fun IntentGuardRoot(
         app.syncOverlayService(settings)
     }
 
-    val tabItems = listOf(
-        DockItem(AppTab.GUARD, "净流", Icons.Outlined.Waves),
-        DockItem(AppTab.CONSTELLATION, "星图", Icons.Outlined.BlurOn),
-        DockItem(AppTab.SETTINGS, "设置", Icons.Outlined.Settings)
-    )
+    val tabItems = remember {
+        listOf(
+            DockItem(
+                value = AppTab.GUARD,
+                label = "净流",
+                icon = Icons.Outlined.Shield,
+                selectedIcon = Icons.Rounded.Shield
+            ),
+            DockItem(
+                value = AppTab.MEMORY_SEA,
+                label = "记忆",
+                icon = Icons.Outlined.BubbleChart,
+                selectedIcon = Icons.Rounded.BubbleChart
+            ),
+            DockItem(
+                value = AppTab.SETTINGS,
+                label = "设置",
+                icon = Icons.Outlined.Settings,
+                selectedIcon = Icons.Rounded.Settings
+            )
+        )
+    }
 
     Scaffold(
         containerColor = IntentColors.Canvas,
@@ -143,9 +166,17 @@ private fun IntentGuardRoot(
                 when (tab) {
                     AppTab.GUARD -> GuardScreen(
                         viewModel = viewModel,
-                        onOpenDebugInspector = { showDebugInspector = true }
+                        onOpenDebugInspector = { showDebugInspector = true },
+                        onOpenConstellation = { domain ->
+                            pendingMemoryDomain = domain
+                            currentTab = AppTab.MEMORY_SEA
+                        }
                     )
-                    AppTab.CONSTELLATION -> ConstellationScreen(viewModel = viewModel)
+                    AppTab.MEMORY_SEA -> ConstellationScreen(
+                        viewModel = viewModel,
+                        initialDomainFilter = pendingMemoryDomain,
+                        onConsumeInitialDomain = { pendingMemoryDomain = null }
+                    )
                     AppTab.SETTINGS -> SettingsAndLedgerScreen(
                         viewModel = viewModel,
                         onOpenDebugInspector = { showDebugInspector = true }

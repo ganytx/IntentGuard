@@ -35,9 +35,9 @@ class OpenAiCompatibleBackend : InferenceBackend {
     override val backendName: String = "OpenAI-Compatible Cloud API"
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(16, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -163,7 +163,7 @@ class OpenAiCompatibleBackend : InferenceBackend {
         }
         val shortIdToCardKey = cards.mapIndexed { idx, c -> "${idx + 1}" to c.cardKey }.toMap()
 
-        val userPrompt = "请判定以下视频卡片：\n$itemsJson"
+        val userPrompt = "请判定以下内容卡片：\n$itemsJson"
         val bodyJson = buildJsonObject {
             put("model", settings.apiModel.trim())
             put("temperature", 0.1)
@@ -236,21 +236,31 @@ class OpenAiCompatibleBackend : InferenceBackend {
         title: String,
         author: String,
         durationSec: Int,
-        settings: GuardSettings
+        settings: GuardSettings,
+        sourceApp: String,
+        pageTags: List<String>
     ): WatchedVideoInsight? = withContext(Dispatchers.IO) {
         if (!settings.hasValidApiConfig) return@withContext null
 
         val domainList = KnowledgeDomain.entries.joinToString(", ") { "${it.name}(${it.displayName})" }
         val systemPrompt = buildString {
-            appendLine("你是「净流」的归档助手。请根据视频标题与作者将其归入一个知识域。")
+            appendLine("你是「净流」的知识归档与细粒度标签提取助手。请结合标题、作者与原始页面标签，为该内容分配最精准的大类 domain、具体细分标签 topicLabel（严禁输出「生活」「日常」「科技」「其他」等宽泛词），以及 3-5 个细粒度中文/技术标签 tags。")
             appendLine("可选 domain：$domainList")
-            appendLine("""严格输出单个 JSON 对象：{"domain":"CS_ENGINEERING","topicLabel":"4-6字主题","tags":["词1","词2"],"isProductive":true}""")
+            appendLine("""严格输出单个 JSON 对象：{"domain":"CS_ENGINEERING","topicLabel":"Linux内核","tags":["Linux内核","进程调度","操作系统","底层原理"],"isProductive":true}""")
+        }
+
+        val userContent = buildString {
+            appendLine("来源：$sourceApp")
+            appendLine("标题：$title")
+            if (author.isNotBlank()) appendLine("作者：$author")
+            if (pageTags.isNotEmpty()) appendLine("原始页面标签：${pageTags.take(10).joinToString("、")}")
+            append("停留时长：${durationSec}秒")
         }
 
         val bodyJson = buildJsonObject {
             put("model", settings.apiModel.trim())
             put("temperature", 0.1)
-            put("max_tokens", 160)
+            put("max_tokens", 200)
             put("messages", buildJsonArray {
                 add(buildJsonObject {
                     put("role", "system")
@@ -258,7 +268,7 @@ class OpenAiCompatibleBackend : InferenceBackend {
                 })
                 add(buildJsonObject {
                     put("role", "user")
-                    put("content", "标题：$title\n作者：$author\n观看时长：${durationSec}秒")
+                    put("content", userContent)
                 })
             })
         }

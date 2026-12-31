@@ -145,7 +145,7 @@ fun DebugInspectorDialog(
                                 Spacer(Modifier.height(6.dp))
                                 Text(
                                     text = if (hasApiConfigured) {
-                                        "打开 B 站滚动卡片后显示请求记录"
+                                        "打开 B 站、知乎等已守护应用滚动卡片后显示请求记录"
                                     } else {
                                         "在「设置 → 模型连接」填写 API Key 后启用"
                                     },
@@ -177,7 +177,7 @@ fun DebugInspectorDialog(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "打开 B 站后显示屏幕采集节点",
+                                text = "打开 B 站、知乎等已守护应用后显示屏幕采集节点",
                                 fontSize = 13.5.sp,
                                 color = IntentColors.InkSecondary
                             )

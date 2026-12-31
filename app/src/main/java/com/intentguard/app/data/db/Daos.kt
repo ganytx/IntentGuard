@@ -18,6 +18,9 @@ interface AttentionRecordDao {
     @Query("SELECT * FROM attention_records WHERE isDemo = 0 ORDER BY createdAt DESC LIMIT :limit")
     suspend fun getRecentRealRecords(limit: Int = 50): List<AttentionRecordEntity>
 
+    @Query("SELECT * FROM attention_records WHERE isDemo = 0 ORDER BY createdAt DESC")
+    suspend fun getAllRealRecords(): List<AttentionRecordEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(record: AttentionRecordEntity): Long
 
@@ -26,6 +29,34 @@ interface AttentionRecordDao {
 
     @Query("UPDATE attention_records SET userNote = :note WHERE id = :id")
     suspend fun updateNote(id: Long, note: String)
+
+    @Query("UPDATE attention_records SET sourceUrl = :url WHERE id = :id")
+    suspend fun updateSourceUrl(id: Long, url: String)
+
+    @Query("UPDATE attention_records SET title = :title WHERE id = :id")
+    suspend fun updateTitle(id: Long, title: String)
+
+    @Query("UPDATE attention_records SET durationSeconds = :durationSeconds, sourceUrl = :sourceUrl, tagsJson = :tagsJson, author = :author WHERE id = :id")
+    suspend fun updateSessionDetails(
+        id: Long,
+        durationSeconds: Int,
+        sourceUrl: String,
+        tagsJson: String,
+        author: String
+    )
+
+    @Query("UPDATE attention_records SET durationSeconds = :durationSeconds, sourceUrl = :sourceUrl, tagsJson = :tagsJson, author = :author, domain = :domain, topicLabel = :topicLabel, userNote = :userNote, createdAt = :createdAt WHERE id = :id")
+    suspend fun updateMergedRecord(
+        id: Long,
+        durationSeconds: Int,
+        sourceUrl: String,
+        tagsJson: String,
+        author: String,
+        domain: String,
+        topicLabel: String,
+        userNote: String,
+        createdAt: Long
+    )
 
     @Query("DELETE FROM attention_records WHERE id = :id")
     suspend fun deleteById(id: Long)

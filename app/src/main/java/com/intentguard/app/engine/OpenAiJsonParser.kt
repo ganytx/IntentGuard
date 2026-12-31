@@ -184,9 +184,9 @@ object OpenAiJsonParser {
             ?.ifBlank { domain.displayName }
             ?: domain.displayName
         val tags = obj["tags"]?.let { elem ->
-            (elem as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.take(8) }
+            (elem as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.take(12) }
                 ?.filter { it.isNotEmpty() }
-                ?.take(4)
+                ?.take(6)
         } ?: listOf(topicLabel)
         val isProductive = obj["isProductive"]?.jsonPrimitive?.booleanOrNull ?: true
 

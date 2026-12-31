@@ -17,6 +17,8 @@ import com.intentguard.app.data.model.BlurIntensity
 import com.intentguard.app.data.model.BuiltInModes
 import com.intentguard.app.data.model.FocusModeProfile
 import com.intentguard.app.data.model.GuardSettings
+import com.intentguard.app.data.model.ManualEdgeOverride
+import com.intentguard.app.data.model.SupportedApp
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
@@ -38,6 +40,7 @@ class SettingsRepository(private val context: Context) {
         val MODES_JSON = stringPreferencesKey("modes_json")
         val CURRENT_INTENT = stringPreferencesKey("current_intent")
         val ENABLED_CATEGORIES = stringSetPreferencesKey("enabled_categories")
+        val ENABLED_APPS = stringSetPreferencesKey("enabled_apps")
         val CUSTOM_RULES = stringPreferencesKey("custom_rules")
         val CUSTOM_SYSTEM_PROMPT = stringPreferencesKey("custom_system_prompt")
         val BLUR_INTENSITY = stringPreferencesKey("blur_intensity")
@@ -45,6 +48,7 @@ class SettingsRepository(private val context: Context) {
         val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
         val FLOATING_PILL_ENABLED = booleanPreferencesKey("floating_pill_enabled")
         val AUTO_EXIT_BLOCKED = booleanPreferencesKey("auto_exit_blocked_video")
+        val GENTLE_DRIFT_REMINDER = booleanPreferencesKey("gentle_drift_reminder_enabled")
         val MIN_WATCH_SEC = intPreferencesKey("min_watch_record_sec")
         val API_PRESET = stringPreferencesKey("api_preset")
         val API_BASE_URL = stringPreferencesKey("api_base_url")
@@ -55,6 +59,7 @@ class SettingsRepository(private val context: Context) {
         val DEBUG_MODE = booleanPreferencesKey("debug_mode")
         val PILL_Y_FRACTION = floatPreferencesKey("pill_y_fraction")
         val PILL_ON_RIGHT = booleanPreferencesKey("pill_on_right")
+        val MANUAL_EDGE_OVERRIDES_JSON = stringPreferencesKey("manual_edge_overrides_json")
     }
 
     private val defaultCategories = setOf(
@@ -64,11 +69,16 @@ class SettingsRepository(private val context: Context) {
         BlockCategory.LOW_EFFORT_SLOP.name
     )
 
+    private val defaultApps = SupportedApp.defaultEnabled.map { it.name }.toSet()
+
     val settingsFlow: Flow<GuardSettings> = context.intentGuardDataStore.data.map { prefs ->
         val rawCats = prefs[Keys.ENABLED_CATEGORIES] ?: defaultCategories
         val parsedCats = rawCats.mapNotNull { name ->
             BlockCategory.entries.firstOrNull { it.name == name && it.isUserToggleable }
         }.toSet()
+
+        val rawApps = prefs[Keys.ENABLED_APPS] ?: defaultApps
+        val parsedApps = rawApps.mapNotNull { SupportedApp.fromRaw(it) }.toSet()
 
         val modes = parseModes(prefs[Keys.MODES_JSON])
         val activeModeId = prefs[Keys.ACTIVE_MODE_ID]?.takeIf { id -> modes.any { it.id == id } }
@@ -83,6 +93,7 @@ class SettingsRepository(private val context: Context) {
             modes = modes,
             currentIntent = prefs[Keys.CURRENT_INTENT] ?: "",
             enabledCategories = parsedCats,
+            enabledApps = parsedApps,
             customRulesText = prefs[Keys.CUSTOM_RULES] ?: "",
             customSystemPrompt = prefs[Keys.CUSTOM_SYSTEM_PROMPT] ?: "",
             blurIntensity = BlurIntensity.fromRaw(prefs[Keys.BLUR_INTENSITY]),
@@ -90,7 +101,8 @@ class SettingsRepository(private val context: Context) {
             hapticsEnabled = prefs[Keys.HAPTICS_ENABLED] ?: true,
             floatingPillEnabled = prefs[Keys.FLOATING_PILL_ENABLED] ?: true,
             autoExitBlockedVideo = prefs[Keys.AUTO_EXIT_BLOCKED] ?: true,
-            minWatchRecordSeconds = prefs[Keys.MIN_WATCH_SEC] ?: 15,
+            gentleDriftReminderEnabled = prefs[Keys.GENTLE_DRIFT_REMINDER] ?: true,
+            minWatchRecordSeconds = prefs[Keys.MIN_WATCH_SEC] ?: 10,
             apiPreset = preset,
             apiBaseUrl = prefs[Keys.API_BASE_URL] ?: preset.defaultBaseUrl,
             apiKey = KeystoreCrypto.decrypt(prefs[Keys.API_KEY_ENC] ?: ""),
@@ -99,8 +111,18 @@ class SettingsRepository(private val context: Context) {
             showBlockedOrbitDust = prefs[Keys.SHOW_BLOCKED_DUST] ?: true,
             debugModeEnabled = prefs[Keys.DEBUG_MODE] ?: false,
             pillYFraction = prefs[Keys.PILL_Y_FRACTION] ?: 0.28f,
-            pillOnRight = prefs[Keys.PILL_ON_RIGHT] ?: true
+            pillOnRight = prefs[Keys.PILL_ON_RIGHT] ?: true,
+            manualEdgeOverrides = parseEdgeOverrides(prefs[Keys.MANUAL_EDGE_OVERRIDES_JSON])
         )
+    }
+
+    private fun parseEdgeOverrides(raw: String?): List<ManualEdgeOverride> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            json.decodeFromString<List<ManualEdgeOverride>>(raw)
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     private fun parseModes(raw: String?): List<FocusModeProfile> {
@@ -183,6 +205,14 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun toggleSupportedApp(app: SupportedApp, enabled: Boolean) {
+        context.intentGuardDataStore.edit { prefs ->
+            val current = (prefs[Keys.ENABLED_APPS] ?: defaultApps).toMutableSet()
+            if (enabled) current.add(app.name) else current.remove(app.name)
+            prefs[Keys.ENABLED_APPS] = current
+        }
+    }
+
     suspend fun setCustomRules(rules: String) {
         context.intentGuardDataStore.edit { it[Keys.CUSTOM_RULES] = rules }
     }
@@ -209,6 +239,36 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAutoExitBlockedVideo(enabled: Boolean) {
         context.intentGuardDataStore.edit { it[Keys.AUTO_EXIT_BLOCKED] = enabled }
+    }
+
+    suspend fun setGentleDriftReminderEnabled(enabled: Boolean) {
+        context.intentGuardDataStore.edit { it[Keys.GENTLE_DRIFT_REMINDER] = enabled }
+    }
+
+    suspend fun addManualEdge(keyA: String, keyB: String) {
+        if (keyA.isBlank() || keyB.isBlank() || keyA == keyB) return
+        val lo = minOf(keyA, keyB)
+        val hi = maxOf(keyA, keyB)
+        context.intentGuardDataStore.edit { prefs ->
+            val current = parseEdgeOverrides(prefs[Keys.MANUAL_EDGE_OVERRIDES_JSON])
+                .filterNot { it.matches(lo, hi) }
+                .toMutableList()
+            current.add(ManualEdgeOverride(fromKey = lo, toKey = hi, removed = false))
+            prefs[Keys.MANUAL_EDGE_OVERRIDES_JSON] = json.encodeToString(current)
+        }
+    }
+
+    suspend fun removeManualOrAutoEdge(keyA: String, keyB: String) {
+        if (keyA.isBlank() || keyB.isBlank() || keyA == keyB) return
+        val lo = minOf(keyA, keyB)
+        val hi = maxOf(keyA, keyB)
+        context.intentGuardDataStore.edit { prefs ->
+            val current = parseEdgeOverrides(prefs[Keys.MANUAL_EDGE_OVERRIDES_JSON])
+                .filterNot { it.matches(lo, hi) }
+                .toMutableList()
+            current.add(ManualEdgeOverride(fromKey = lo, toKey = hi, removed = true))
+            prefs[Keys.MANUAL_EDGE_OVERRIDES_JSON] = json.encodeToString(current)
+        }
     }
 
     suspend fun setApiConfig(

@@ -11,9 +11,9 @@ import kotlin.math.sqrt
 
 /**
  * 纯 Kotlin 确定性星图布局引擎（可完整进行 JVM 单元测试）：
- * 将用户的注意力记录按「知识域 + 主题标签」聚合成璀璨的星座节点，
- * 同一知识域内部以及同日学习的星点之间生成纤细连线，
- * 今日被拦截的低质量内容化作外轨道之外的微尘，象征“守住了注意力边界”。
+ * - 支持少量节点（3~8 颗）优雅铺展与大量节点（10~40 颗）自然聚类，杜绝文字标签挤压重叠；
+ * - 生成域内最近邻骨架连线 + 同标签/同日跨领域关联脉络；
+ * - 被拦截噪声化作外轨道之外的微尘，直观呈现注意力边界。
  */
 data class StarNode(
     val id: String,
@@ -69,7 +69,6 @@ object ConstellationLayoutEngine {
             )
         }
 
-        // Group by (domain, topicLabel) so related videos reinforce the same glowing star
         val grouped = records.groupBy {
             KnowledgeDomain.fromRaw(it.domain) to it.topicLabel.ifBlank { KnowledgeDomain.fromRaw(it.domain).displayName }
         }
@@ -77,32 +76,46 @@ object ConstellationLayoutEngine {
         val domainAnchorMap = LinkedHashMap<KnowledgeDomain, Pair<Float, Float>>()
         KnowledgeDomain.entries.forEach { domain ->
             val rad = domain.anchorAngleDeg * (PI / 180.0)
-            domainAnchorMap[domain] = (cos(rad) * 165.0).toFloat() to (sin(rad) * 155.0).toFloat()
+            domainAnchorMap[domain] = (cos(rad) * 165.0).toFloat() to (sin(rad) * 165.0).toFloat()
         }
 
         val mutableNodes = mutableListOf<MutableNode>()
         val entriesSorted = grouped.entries.sortedWith(
             compareBy<Map.Entry<Pair<KnowledgeDomain, String>, List<AttentionRecordEntity>>> { it.key.first.ordinal }
+                .thenByDescending { e -> e.value.sumOf { it.durationSeconds } }
                 .thenBy { it.key.second }
         )
 
+        val totalCount = entriesSorted.size
         entriesSorted.forEachIndexed { idx, (key, list) ->
             val (domain, topic) = key
-            val anchor = domainAnchorMap[domain] ?: (0f to 0f)
-            val hashSeed = "$domain|$topic".hashCode()
-            val subAngle = ((hashSeed and 0xFFFF) / 65535.0) * 2.0 * PI
-            val subDist = 36f + (idx % 3) * 28f
-
             val totalSec = list.sumOf { it.durationSeconds.coerceAtLeast(30) }
-            val radius = (11f + sqrt(totalSec / 180f) * 4.8f).coerceIn(11f, 30f)
+            val radius = (14f + sqrt(totalSec / 180f) * 5.2f).coerceIn(14f, 32f)
+
+            val initX: Float
+            val initY: Float
+            if (totalCount <= 8) {
+                // Balanced constellation spread so small graphs (3-8 nodes) look like a spacious star chart, never a cramped lump!
+                val angle = -PI / 2.0 + (2.0 * PI * idx / totalCount.coerceAtLeast(1))
+                val ringDist = if (totalCount <= 3) 125f else 145f + (idx % 2) * 38f
+                initX = (cos(angle) * ringDist).toFloat()
+                initY = (sin(angle) * ringDist).toFloat()
+            } else {
+                val anchor = domainAnchorMap[domain] ?: (0f to 0f)
+                val hashSeed = "$domain|$topic".hashCode()
+                val subAngle = ((hashSeed and 0xFFFF) / 65535.0) * 2.0 * PI
+                val subDist = 48f + (idx % 3) * 34f
+                initX = anchor.first + (cos(subAngle) * subDist).toFloat()
+                initY = anchor.second + (sin(subAngle) * subDist).toFloat()
+            }
 
             mutableNodes.add(
                 MutableNode(
                     id = "${domain.name}::$topic",
                     label = topic,
                     domain = domain,
-                    x = anchor.first + (cos(subAngle) * subDist).toFloat(),
-                    y = anchor.second + (sin(subAngle) * subDist).toFloat(),
+                    x = initX,
+                    y = initY,
                     radius = radius,
                     totalSeconds = totalSec,
                     records = list.sortedByDescending { it.createdAt },
@@ -112,10 +125,11 @@ object ConstellationLayoutEngine {
             )
         }
 
-        // Deterministic relaxation so stars never collide while staying gracefully clustered
-        val iterations = 48
+        // Deterministic label-aware force relaxation so nodes and text labels have generous breathing room
+        val minPadding = if (totalCount <= 8) 78f else 54f
+        val anchorPull = if (totalCount <= 8) 0.016f else 0.040f
+        val iterations = 64
         for (iter in 0 until iterations) {
-            // Pairwise repulsion
             for (i in mutableNodes.indices) {
                 for (j in i + 1 until mutableNodes.size) {
                     val a = mutableNodes[i]
@@ -125,12 +139,12 @@ object ConstellationLayoutEngine {
                     var dist = hypot(dx, dy)
                     if (dist < 0.01f) {
                         dx = 1f
-                        dy = 0.5f
+                        dy = 0.6f
                         dist = hypot(dx, dy)
                     }
-                    val minSep = a.radius + b.radius + 36f
+                    val minSep = a.radius + b.radius + minPadding
                     if (dist < minSep) {
-                        val push = (minSep - dist) * 0.42f
+                        val push = (minSep - dist) * 0.44f
                         val ux = dx / dist
                         val uy = dy / dist
                         a.x -= ux * push
@@ -141,13 +155,12 @@ object ConstellationLayoutEngine {
                 }
             }
 
-            // Gentle pull toward domain anchor & keep inside inner safe orbit
             for (n in mutableNodes) {
                 val anchor = domainAnchorMap[n.domain] ?: (0f to 0f)
-                n.x += (anchor.first - n.x) * 0.045f
-                n.y += (anchor.second - n.y) * 0.045f
+                n.x += (anchor.first - n.x) * anchorPull
+                n.y += (anchor.second - n.y) * anchorPull
 
-                val maxR = OUTER_ORBIT_RADIUS - n.radius - 26f
+                val maxR = OUTER_ORBIT_RADIUS - n.radius - 24f
                 val r = hypot(n.x, n.y)
                 if (r > maxR && r > 0.01f) {
                     val scale = maxR / r
@@ -172,30 +185,87 @@ object ConstellationLayoutEngine {
             )
         }
 
-        // Build delicate edges: chain within each domain + light bridge across domains lit today
+        // Build clean, organic Obsidian-like graph edges:
+        // 1. Within each domain: connect each node to its nearest neighbor (minimum spanning chain -> zero ugly crossed lines!)
+        // 2. Across domains: connect nodes lit today or sharing tags/closest temporal proximity
         val edges = mutableListOf<StarEdge>()
         val edgeSet = mutableSetOf<String>()
 
+        fun addEdge(a: StarNode, b: StarNode, colorHex: Long, sameDomain: Boolean) {
+            if (a.id == b.id) return
+            val key = orderedKey(a.id, b.id)
+            if (edgeSet.add(key)) {
+                edges.add(StarEdge(a.id, b.id, colorHex, isSameDomain = sameDomain))
+            }
+        }
+
         finalNodes.groupBy { it.domain }.forEach { (domain, domainNodes) ->
-            for (i in 0 until domainNodes.size - 1) {
-                val a = domainNodes[i]
-                val b = domainNodes[i + 1]
-                val key = orderedKey(a.id, b.id)
-                if (edgeSet.add(key)) {
-                    edges.add(StarEdge(a.id, b.id, domain.colorHex, isSameDomain = true))
+            if (domainNodes.size >= 2) {
+                // Prim-like nearest-neighbor spanning tree inside domain
+                val connected = mutableListOf(domainNodes.first())
+                val remaining = domainNodes.drop(1).toMutableList()
+                while (remaining.isNotEmpty()) {
+                    var bestFrom = connected.first()
+                    var bestTo = remaining.first()
+                    var bestDist = Float.MAX_VALUE
+                    for (c in connected) {
+                        for (r in remaining) {
+                            val d = hypot(c.x - r.x, c.y - r.y)
+                            if (d < bestDist) {
+                                bestDist = d
+                                bestFrom = c
+                                bestTo = r
+                            }
+                        }
+                    }
+                    addEdge(bestFrom, bestTo, domain.colorHex, sameDomain = true)
+                    connected.add(bestTo)
+                    remaining.remove(bestTo)
+                }
+                // Add one graceful triangle closure for rich clusters of >= 4 nodes
+                if (domainNodes.size >= 4) {
+                    val hub = domainNodes.maxByOrNull { it.totalSeconds }
+                    val second = domainNodes.filter { it != hub }.minByOrNull { hypot(it.x - (hub?.x ?: 0f), it.y - (hub?.y ?: 0f)) }
+                    if (hub != null && second != null) {
+                        addEdge(hub, second, domain.colorHex, sameDomain = true)
+                    }
                 }
             }
         }
 
-        val litToday = finalNodes.filter { it.isLitToday }
+        // Cross-domain bridges: connect nearest pairs across domains (by today activity, shared tags, or nearest neighbor so no orphan islands!)
+        val nodesByDomain = finalNodes.groupBy { it.domain }
+        val domainHubs = nodesByDomain.values.mapNotNull { list -> list.maxByOrNull { it.totalSeconds } }
+        if (domainHubs.size >= 2) {
+            val connectedHubs = mutableListOf(domainHubs.first())
+            val remainingHubs = domainHubs.drop(1).toMutableList()
+            while (remainingHubs.isNotEmpty()) {
+                var bestFrom = connectedHubs.first()
+                var bestTo = remainingHubs.first()
+                var bestDist = Float.MAX_VALUE
+                for (c in connectedHubs) {
+                    for (r in remainingHubs) {
+                        val d = hypot(c.x - r.x, c.y - r.y)
+                        if (d < bestDist) {
+                            bestDist = d
+                            bestFrom = c
+                            bestTo = r
+                        }
+                    }
+                }
+                addEdge(bestFrom, bestTo, 0xFF64748B, sameDomain = false)
+                connectedHubs.add(bestTo)
+                remainingHubs.remove(bestTo)
+            }
+        }
+
+        // Connect same-day study trail across domains
+        val litToday = finalNodes.filter { it.isLitToday }.sortedBy { it.records.firstOrNull()?.createdAt ?: 0L }
         for (i in 0 until litToday.size - 1) {
             val a = litToday[i]
             val b = litToday[i + 1]
             if (a.domain != b.domain) {
-                val key = orderedKey(a.id, b.id)
-                if (edgeSet.add(key)) {
-                    edges.add(StarEdge(a.id, b.id, 0xFF98A2B3, isSameDomain = false))
-                }
+                addEdge(a, b, 0xFF60A5FA, sameDomain = false)
             }
         }
 

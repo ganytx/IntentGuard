@@ -26,7 +26,9 @@ interface InferenceBackend {
         title: String,
         author: String,
         durationSec: Int,
-        settings: GuardSettings
+        settings: GuardSettings,
+        sourceApp: String = "Bilibili",
+        pageTags: List<String> = emptyList()
     ): WatchedVideoInsight?
 
     suspend fun generateDailyReflection(

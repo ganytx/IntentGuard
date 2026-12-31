@@ -16,6 +16,8 @@ import com.intentguard.app.data.model.ConnectionTestResult
 import com.intentguard.app.data.model.GuardEventAction
 import com.intentguard.app.data.model.GuardSettings
 import com.intentguard.app.data.model.KnowledgeDomain
+import com.intentguard.app.data.model.SupportedApp
+import com.intentguard.app.engine.LocalTopicClassifier
 import com.intentguard.app.service.LiveServiceStatus
 import com.intentguard.app.service.ServiceStatusBus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,12 +72,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setStudyMode(enabled: Boolean) = viewModelScope.launch { settingsRepo.setStudyMode(enabled) }
     fun setCurrentIntent(intent: String) = viewModelScope.launch { settingsRepo.setCurrentIntent(intent) }
     fun toggleCategory(cat: BlockCategory, enabled: Boolean) = viewModelScope.launch { settingsRepo.toggleCategory(cat, enabled) }
+    fun toggleSupportedApp(app: SupportedApp, enabled: Boolean) = viewModelScope.launch { settingsRepo.toggleSupportedApp(app, enabled) }
     fun setCustomRules(rules: String) = viewModelScope.launch { settingsRepo.setCustomRules(rules) }
     fun setBlurIntensity(intensity: BlurIntensity) = viewModelScope.launch { settingsRepo.setBlurIntensity(intensity) }
     fun setHoldToUnveilMs(ms: Long) = viewModelScope.launch { settingsRepo.setHoldToUnveilMs(ms) }
     fun setHapticsEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setHapticsEnabled(enabled) }
     fun setFloatingPillEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setFloatingPillEnabled(enabled) }
     fun setAutoExitBlockedVideo(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAutoExitBlockedVideo(enabled) }
+    fun setGentleDriftReminderEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setGentleDriftReminderEnabled(enabled) }
+    fun connectMemoryStars(keyA: String, keyB: String) = viewModelScope.launch { settingsRepo.addManualEdge(keyA, keyB) }
+    fun disconnectMemoryStars(keyA: String, keyB: String) = viewModelScope.launch { settingsRepo.removeManualOrAutoEdge(keyA, keyB) }
     fun setShowDemoConstellation(show: Boolean) = viewModelScope.launch { settingsRepo.setShowDemoConstellation(show) }
     fun setShowBlockedOrbitDust(show: Boolean) = viewModelScope.launch { settingsRepo.setShowBlockedOrbitDust(show) }
     fun setDebugModeEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setDebugModeEnabled(enabled) }
@@ -130,20 +136,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         domain: KnowledgeDomain,
         topicLabel: String,
         durationMinutes: Int,
-        note: String
+        note: String,
+        sourceUrl: String = "",
+        tagsRaw: String = ""
     ) {
         viewModelScope.launch {
             val cleanTitle = title.trim()
             if (cleanTitle.isEmpty()) return@launch
-            val cleanTopic = topicLabel.trim().ifBlank { domain.displayName }
+            val parsedUserTags = tagsRaw.split(',', '，', '、', ' ', '#')
+                .map { LocalTopicClassifier.cleanTag(it) }
+                .filter { LocalTopicClassifier.isUsefulTag(it) }
+                .distinct()
+            val cleanTopic = topicLabel.trim().ifBlank {
+                parsedUserTags.firstOrNull()
+                    ?: LocalTopicClassifier.refineSubTopic("", cleanTitle, author, domain)
+            }
+            val finalTags = LinkedHashSet<String>().apply {
+                add(cleanTopic)
+                addAll(parsedUserTags)
+                addAll(LocalTopicClassifier.extractFineTags(cleanTitle, author, cleanTopic))
+            }.take(6).toList()
+
             db.attentionRecordDao().insert(
                 AttentionRecordEntity(
                     title = cleanTitle,
                     author = author.trim(),
                     sourceApp = "手动记录",
+                    sourceUrl = sourceUrl.trim(),
                     domain = domain.name,
                     topicLabel = cleanTopic,
-                    tagsJson = Json.encodeToString(listOf(cleanTopic)),
+                    tagsJson = Json.encodeToString(finalTags),
                     durationSeconds = durationMinutes.coerceIn(1, 480) * 60,
                     userNote = note.trim(),
                     isDemo = false,
@@ -157,6 +179,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (recordId < 0) return // Demo records are immutable in-memory samples
         viewModelScope.launch {
             db.attentionRecordDao().updateNote(recordId, note.trim())
+        }
+    }
+
+    fun updateRecordUrl(recordId: Long, url: String) {
+        if (recordId < 0) return
+        viewModelScope.launch {
+            db.attentionRecordDao().updateSourceUrl(recordId, url.trim())
         }
     }
 

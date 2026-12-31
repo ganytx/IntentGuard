@@ -1,74 +1,112 @@
-# IntentGuard · 意图守卫
+# 净流 · IntentGuard
 
-> **第二十届全国大学生软件创新大赛 · 赛题 2「AI 融入日常——面向移动终端的系统级智能体验创新」**
->
-> 把被推荐算法劫持的注意力主权，温和地还给人。
+> **把被算法牵着走的注意力，温和地还给人。**
 
-## 核心理念与产品亮点
+我们大概都有过这样的瞬间：本来只是打开 B 站想查一个概念，或者打开知乎想看一个问题的讨论。二十分钟后回过神来，手指还在机械地往下划——刚刚看过什么，几乎一条也想不起来，只剩下一点疲惫和隐约的自责。
 
-1. **温和摩擦（Gentle Friction），而非粗暴锁机**
-   - 在 B 站首页推荐流实时读取可见视频卡片文本与坐标，对情绪对立、焦虑贩卖、猎奇标题党、营销号泔水及学习模式下偏离意图的内容覆盖 **macOS Light 暖瓷毛玻璃雾化层**。
-   - **轻点**：弹性微缩 + 线性马达微振，并浮现 `误判放行` 快捷纠偏入口；
-   - **原地长按 1.5s**：环形进度条推进完成“破雾”，把最终决定权留在理性大脑；
-   - **滑动透传**：按在雾化卡片上直接滑动时，通过无障碍手势自动透传滚动，不卡手。
+这并不全是因为「自制力不够」。信息流天生就是为留住眼球而设计的：情绪对立、贩卖焦虑、空洞猎奇，还有总能精准勾走注意力的「猜你喜欢」。而市面上大多数专注或防沉迷工具，做法又太生硬——直接把整个软件一刀切锁死，好像人只能靠惩罚来管住自己。
 
-2. **注意力星图（Attention Constellation）**
-   - 刷完一天手机不再空空如也：你在 B 站专注观看的高质量内容（及手动记录的阅读/自习）会沉淀进本地 SQLite **注意力数据库**，按七大知识域聚合成可双指缩放、拖拽、点开写 Apple Notes 式思考笔记的交互星图。
-   - 严格遵守比赛“数据诚实”要求：首次体验提供内存级 **演示数据** 开关，绝不混入真实统计与导出报告。
+**「净流」想做一件更克制、也更尊重人的事。**
 
-3. **自带 API（BYO-API）+ 三级低延迟流水线**
-   - 支持用户自行填入 **DeepSeek / 通义千问 / 豆包 / OpenAI / Gemini / 任意 OpenAI 兼容端点**（含本地 Ollama / vLLM），Key 通过 Android Keystore AES-256-GCM 加密存储。
-   - `L0 用户纠偏/破雾白名单 (<1ms)` → `L1 内存 LRU & Room 缓存 (<5ms)` → `L2 本地快筛规则 (<10ms) + 云端大模型批量并发精判`。
+它不想替你关掉整个互联网，而是站在信息流涌向你的那一刻，替你轻轻挡掉那些本来就不想看、也不值得消耗心力的噪声；当你真的不小心走神时，在屏幕边轻轻提醒你一句；然后，把你真正认真看过、停留过、思考过的内容留下来，慢慢长成一片属于你自己的 3D 记忆星海。
 
-4. **macOS Light / Apple Notes / Things 3 审美与手感**
-   - 暖瓷底色 `#F6F6F3`、超细 hairline 分割线、物理弹簧开关与分段控制器、底部磨砂浮动 Dock、可贴边吸附的悬浮灵动胶囊。
-   - 内置 **雾化手感体验沙盒**，无需开启系统权限即可立刻实测真实 AI 判定与长按破雾手感。
+---
 
-5. **预留未来演进架构**
-   - `platform/PlatformCapabilities.kt`：解耦 `InferenceBackend`、`AmbientStatusSurface`、`ConstellationShareBridge`，后续迁移 **OPPO ColorOS**（端侧 AI / 流体云 / 超级碰一碰 / 互联开放能力）无需改动业务编排与 UI。
-   - `video/SubtitleAnalyzerContract.kt`：预留 **一键省流 & 观点审视** 接口契约（公开 CC 字幕优先 → 可选 Cookie 解锁全量 AI 字幕 → 无障碍界面兜底）。
+## 为什么做「净流」
 
-## 目录结构
+### 1. 温和挡噪，不打断你的使用手感
+- **跨应用信息流过滤**：通过统一平台解析架构，目前已原生支持 **哔哩哔哩**（首页推荐流 + 播放页下方相关推荐）与 **知乎**（首页推荐流），并预留了扩展更多内容平台的接口。
+- **安静的瓷白雾层**：识别到情绪对立、焦虑贩卖、猎奇标题、低质搬运，或在专注模式下偏离目标的内容时，在原卡片位置覆盖一层贴合圆角的淡雅雾层。
+- **100% 原生触摸透传 + 120Hz 刚体跟手**：雾层不拦截滑动手势，手指按在被遮挡的卡片上依然可以丝滑滚动；追踪线程与内容发现线程彻底分离，配合多锚点刚体物理引擎，滑动不抖动、不漂移，也不误伤视频正文与评论区。
+
+### 2. 专注模式，和一句刚刚好的「轻提醒」
+- 内置「常规」「学计算机」「考研备考」等模式，也支持自由创建属于自己的专注主题与放行关键词。
+- **跨应用 20 秒偏离温和提醒**（可随时开关）：开启专注模式后，无论切到哪个软件，如果你不知不觉偏离了当前目标超过 20 秒，悬浮胶囊旁边会悄悄滑出一行纯文字轻提示——没有刺眼弹窗，也没有说教，只是像坐在旁边的朋友轻轻拍一下肩膀；轻点即可暂缓当前应用 10 分钟。
+
+### 3. 「记忆」：让认真看过的内容真正沉淀下来
+- 刷完手机不该只剩空白。当你在一个视频或内容里认真停留满 **10 秒**，它会自动去重沉淀进本地数据库，并尽可能补全真实原链与官方标签，把同条内容的累计观看时长自然合并。
+- **淡蓝 3D 记忆图谱**：
+  - 单条内容即为一颗星点，停留越久星点越醒目；超过 10 条高度相似内容会自动聚合成带计数的大星，轻点在三维空间原位展开。
+  - **可自由操控与整理**：支持轨道旋转与视口平移切换、双指推拉缩放（按透视距离平滑展开标题，凑近显示完整全称）、按住单星三维拖拽、初开与静置 5 秒后缓缓自转。
+  - **更干净的知识脉络**：正常节点连边不设硬性数量上限，但采用更严格的多维亲和门槛减少杂边，对孤立点则放宽兜底；你可以直接在画布上点击任意连边将其断开，也可以点开节点手动为任意两颗星建立或取消连接，所有整理持久保存。
+  - **图内实时搜索 + 极简视野**：按标题、标签、作者或笔记即时搜索高亮定位；顶部 `今日 / 本周 / 全部` 筛选栏与底部统计栏支持一键折叠，把屏幕留给星图本身。
+
+### 4. 一眼看清自己的注意力去向
+- 首页内置克制的注意力仪表盘：切换「今日 / 近 7 天」，直观看到总专注时长、主攻领域分布、时段节律与过滤记录，点击任意领域即可直接跳进「记忆」查看对应脉络。
+- 首次打开尚无数据时，提供纯内存级的示例预览开关，绝不混入你的真实记录与统计报告。
+
+### 5. 自带 API，数据与密钥完全留在本地
+- **BYO-API（自带模型）**：支持 **DeepSeek / 通义千问 / 豆包 / OpenAI / Gemini** 以及任意 OpenAI 兼容接口（含本地 Ollama / vLLM），API Key 经 Android Keystore `AES-256-GCM` 加密保存，仅存于本机。
+- **三级低延迟判定流水线**：`L0 用户纠偏白名单 (<1ms)` → `L1 内存 LRU 与本地数据库缓存 (<5ms)` → `L2 本地规则快筛 + 云端大模型批量精判`。即使不配置 API Key，本地规则模式也能独立流畅工作。
+- **隐私边界**：仅读取已开启守护的内容应用中的可见信息流卡片，不读取聊天记录与支付页面；所有观看记录、笔记与图谱连边均存储在手机本地。
+
+---
+
+## 下载与快速上手
+
+### 安装方式
+- **直接安装（推荐）**：前往本仓库 [Releases](https://github.com/ganytx/IntentGuard/releases) 页面下载最新 APK 安装到 Android 手机（Android 8.0 及以上）。
+- **从源码构建**：
+  ```bash
+  # 运行全量单元测试（当前 76 项 JVM 单元测试）
+  ./gradlew testDebugUnitTest
+
+  # 构建 Debug APK
+  ./gradlew assembleDebug
+  ```
+  构建产物位于 `app/build/outputs/apk/debug/app-debug.apk`，可通过 ADB 安装：
+  ```bash
+  adb install -r app/build/outputs/apk/debug/app-debug.apk
+  ```
+
+### 初次使用 3 步走
+1. **开启权限**：打开「净流」→ 主页点击引导项，依次授权 **无障碍服务** 与 **悬浮窗权限**（建议在手机电池设置中设为「无限制 / 允许后台运行」，避免系统回收服务）。
+2. **选一个你当下的状态**：在主页切换「常规」或「学计算机」等专注模式，也可以按自己的目标新建模式；在「设置 → 守护应用」中按需勾选需要守护的软件。
+3. **可选配置大模型**：在「设置 → 模型连接」中选择常用预设并填入自己的 API Key，测试连接后保存即可获得更细致的语义过滤与每日总结；不填也可直接使用本地规则模式。
+
+---
+
+## 项目结构
 
 ```text
 app/src/main/java/com/intentguard/app/
 ├── data/
-│   ├── model/         # DomainModels (分类、预设、知识域、设置)
-│   ├── db/            # Room 数据库 (attention_records / guard_events / calibration_rules / verdict_cache)
-│   ├── prefs/         # KeystoreCrypto + DataStore SettingsRepository
-│   └── demo/          # 内存级演示星图样例（绝不写入真实数据库）
-├── engine/            # LocalRuleClassifier / OpenAiJsonParser / OpenAiCompatibleBackend / IntentDecisionPipeline
-├── platform/          # 面向 OPPO ColorOS 迁移的平台抽象层
-├── video/             # 预留「一键省流 & 观点审视」接口契约
-├── service/           # BilibiliNodeParser / WatchSessionTracker / IntentAccessibilityService
-├── overlay/           # Haptics / CardVeilOverlayView / FloatingPillView / OverlayManager
+│   ├── model/         # 领域模型（专注模式、过滤维度、知识域、手动连边覆盖、应用设置）
+│   ├── db/            # Room 本地数据库（attention_records / guard_events / calibration_rules / verdict_cache）
+│   ├── prefs/         # Keystore AES-256-GCM 加密 + DataStore 设置仓库
+│   └── demo/          # 内存级演示数据（不写入真实数据库）
+├── engine/
+│   ├── LocalRuleClassifier.kt       # 端侧快筛规则与细粒度标签词典
+│   ├── OpenAiCompatibleBackend.kt   # 通用 OpenAI 兼容大模型后端与 JSON 解析
+│   ├── IntentDecisionPipeline.kt    # L0 / L1 / L2 三级低延迟判定管线
+│   └── FocusDriftMonitor.kt         # 跨应用 20 秒专注偏离监测状态机
+├── service/
+│   ├── PlatformAdapters.kt          # 跨平台解析抽象与原生深链拉起
+│   ├── BilibiliNodeParser.kt        # 哔哩哔哩首页与播放页相关推荐解析
+│   ├── BilibiliLinkResolver.kt      # 真实 BV 直链与官方视频标签补全
+│   ├── ZhihuNodeParser.kt           # 知乎首页信息流解析
+│   ├── WatchSessionTracker.kt       # 10 秒停留落库、去重与时长累加
+│   └── IntentAccessibilityService.kt# 双线程（120Hz 刚体追踪 / 浅层发现）核心无障碍服务
+├── overlay/
+│   ├── VeilMotionEngine.kt          # 多锚点刚体物理引擎与贴边卡片高度重构
+│   ├── MultiCardVeilCanvasView.kt   # 全屏单画布瓷白雾层绘制（100% 触摸透传）
+│   ├── FloatingPillView.kt          # 贴边吸附悬浮胶囊
+│   └── OverlayManager.kt            # 遮罩层级调度、快捷菜单与侧边纯文字轻提醒
+├── platform/          # 系统级能力抽象层（面向未来端侧 AI 与系统服务演进）
+├── video/             # 预留字幕解析与内容提炼契约
 └── ui/
-    ├── theme/         # macOS Light 暖瓷色板与排版系统
-    ├── components/    # MacSurfaceCard / AppleSwitch / MacSegmentedControl / FloatingBottomDock
-    ├── constellation/ # ConstellationEngine + ConstellationScreen（注意力星图）
-    ├── guard/         # GuardScreen + FeedSandboxDialog（守卫控制台与体验沙盒）
-    └── settings/      # SettingsAndLedgerScreen（API 配置、档案明细、验证报告导出）
+    ├── theme/         # 浅色蓝白设计系统与排版规范
+    ├── components/    # 基础交互组件与浮动底栏
+    ├── guard/         # 主页控制台、注意力仪表盘与体验沙盒
+    ├── constellation/ # MemorySeaEngine + ConstellationScreen（3D「记忆」图谱）
+    └── settings/      # 分级设置页、过滤留痕与调试检视器
 ```
 
-## 编译与真机安装
+---
 
-### 构建 APK
-```powershell
-.\gradlew.bat testDebugUnitTest
-.\gradlew.bat assembleDebug
-```
-产物位置：`app\build\outputs\apk\debug\app-debug.apk`
+## 致谢与灵感
 
-### 安装到 Android 手机
-- **方式一（直接拷贝）**：将 `app-debug.apk` 发送至手机并点击安装。
-- **方式二（USB ADB）**：
-  ```powershell
-  adb install -r app\build\outputs\apk\debug\app-debug.apk
-  ```
+- 3D 记忆图谱的三维透视投影与空间排布受到开源项目 [3d-memory-sea](https://github.com/asdfd3/3d-memory-sea) 的启发。
+- 界面节奏与信息呈现吸收了 Apple HIG、Flighty、Opal 与 Obsidian 的克制与秩序感。
 
-### 首次使用 3 步走
-1. 打开 **意图守卫** → **守卫** 页，可先点 **试测雾化手感** 体验沙盒效果。
-2. 点击 **去开启** 授权 **无障碍服务** 与 **悬浮窗权限**（建议在手机电池设置中将本应用设为“无限制/允许后台运行”，避免系统误杀）。
-3. 在 **档案** 页选择模型预设（如 DeepSeek / 通义千问），填入你的 API Key 并点击 **测试连接** → **保存配置**。
-   - 不填 Key 也可正常使用纯本地快筛规则模式。
-   - 体验完成后，在 **档案 → 真实验证统计** 一键导出 Markdown 验证报告，直接用于大赛答辩材料。
+如果「净流」也曾帮你省下过二十分钟漫无目的的滑动，或者替你留住过一段值得反复回味的思考，欢迎点一颗 Star，也欢迎提 Issue 聊聊你希望支持的新平台或想法。

@@ -45,16 +45,74 @@ object BuiltInModes {
     )
 }
 
+enum class SupportedApp(
+    val displayName: String,
+    val shortLabel: String,
+    val packages: Set<String>,
+    val primaryPackage: String,
+    val contentUnitLabel: String
+) {
+    BILIBILI(
+        displayName = "哔哩哔哩",
+        shortLabel = "B 站",
+        packages = setOf(
+            "tv.danmaku.bili",
+            "com.bilibili.app.in",
+            "tv.danmaku.bilibilihd",
+            "com.bilibili.app.blue"
+        ),
+        primaryPackage = "tv.danmaku.bili",
+        contentUnitLabel = "视频"
+    ),
+    ZHIHU(
+        displayName = "知乎",
+        shortLabel = "知乎",
+        packages = setOf(
+            "com.zhihu.android",
+            "com.zhihu.android.lite"
+        ),
+        primaryPackage = "com.zhihu.android",
+        contentUnitLabel = "问答"
+    );
+
+    fun matchesPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return false
+        if (pkg in packages) return true
+        return when (this) {
+            BILIBILI -> pkg.contains("bilibili", ignoreCase = true) || pkg.contains("danmaku.bili", ignoreCase = true)
+            ZHIHU -> pkg.contains("zhihu", ignoreCase = true)
+        }
+    }
+
+    companion object {
+        val defaultEnabled: Set<SupportedApp> = setOf(BILIBILI, ZHIHU)
+
+        fun fromPackage(pkg: String?): SupportedApp? {
+            if (pkg.isNullOrBlank()) return null
+            return entries.firstOrNull { it.matchesPackage(pkg) }
+        }
+
+        fun fromRaw(raw: String?): SupportedApp? {
+            if (raw.isNullOrBlank()) return null
+            return entries.firstOrNull {
+                it.name.equals(raw.trim(), ignoreCase = true) ||
+                    it.displayName == raw.trim() ||
+                    it.shortLabel == raw.trim()
+            }
+        }
+    }
+}
+
 object DefaultPrompts {
     val BASE_SYSTEM_PROMPT: String = """
-你是「净流」的屏幕视频流过滤判定引擎，核心原则是「宁缺毋滥、精准识别真正的内容噪声、绝不误伤优质内容与正常表达」。
+你是「净流」的跨应用屏幕信息流过滤判定引擎，适配哔哩哔哩视频、知乎问答与专栏等内容卡片。核心原则是「宁缺毋滥、精准识别真正的内容噪声、绝不误伤优质内容与正常表达」。
 
 重要防误伤守则（必须严格遵守）：
-1. 严禁仅凭感叹号（! / ！）、问号或激动语气就判定为猎奇标题党。例如「突破世界纪录！」「历时三年终于造出来了！」「开源发布！」属于正常喜悦、真实成就或科技突破，必须放行。
+1. 严禁仅凭感叹号（! / ！）、问号或激动语气就判定为猎奇标题党。例如「突破世界纪录！」「历时三年终于造出来了！」「开源发布！」或知乎正常提问「如何评价某某新技术？」属于正常表达，必须放行。
 2. 只有当标题刻意隐瞒核心信息、信息密度极低、靠惊悚/低俗/荒诞噱头骗点击（如「千万别看，细思极恐」「居然干出这种事，看完沉默了」）时，才判为 CLICKBAIT_SENSATIONAL。
 3. 只有主动挑动群体对立、男女/地域/饭圈引战、宣泄仇恨时，才判为 EMOTIONAL_POLARIZATION；客观温和的社会讨论应放行。
 4. 只有刻意夸大危机制造恐慌收割流量时，才判为 ANXIETY_MONGERING；客观分析行业趋势或实用建议应放行。
-5. 当处于「严格排他模式」（如「学计算机」）时，必须优先以该模式的目标范围为准：与该目标领域无关的视频（哪怕质量不错）应判为 block=true，category="OFF_STUDY_INTENT"。
+5. 当处于「严格排他模式」（如「学计算机」）时，必须优先以该模式的目标范围为准：与该目标领域无关的内容（哪怕质量不错）应判为 block=true，category="OFF_STUDY_INTENT"。
 """.trimIndent()
 }
 
@@ -207,19 +265,26 @@ enum class KnowledgeDomain(
     val anchorAngleDeg: Float
 ) {
     CS_ENGINEERING("计算机", 0xFF007AFF, 0x14007AFF, -90f),
-    SCIENCE_MATH("数理", 0xFF3A6B7C, 0x143A6B7C, -38f),
-    HUMANITIES("人文", 0xFF626A78, 0x14626A78, 14f),
-    DESIGN_AESTHETICS("设计", 0xFF4E5E73, 0x144E5E73, 66f),
-    ECONOMICS_SOCIETY("经济", 0xFF7A6D5C, 0x147A6D5C, 118f),
-    PRODUCTIVITY("方法", 0xFF3A6659, 0x143A6659, 170f),
-    LIFE_GROWTH("生活", 0xFF8E8E93, 0x148E8E93, 222f);
+    SCIENCE_MATH("数理", 0xFF0D9488, 0x140D9488, -60f),
+    TECH_DIGITAL("数码", 0xFF2563EB, 0x142563EB, -30f),
+    POP_SCIENCE("科普", 0xFF0284C7, 0x140284C7, 0f),
+    DESIGN_AESTHETICS("设计", 0xFF5856D6, 0x145856D6, 30f),
+    HUMANITIES("人文", 0xFFD97706, 0x14D97706, 60f),
+    ECONOMICS_SOCIETY("经济", 0xFFBE5A6E, 0x14BE5A6E, 90f),
+    PRODUCTIVITY("方法", 0xFF2E8555, 0x142E8555, 120f),
+    ACG_ENTERTAINMENT("影音", 0xFF7C3AED, 0x147C3AED, 150f),
+    FOOD_TRAVEL("食旅", 0xFFEA580C, 0x14EA580C, 180f),
+    FITNESS_HEALTH("健康", 0xFF16A34A, 0x1416A34A, 210f),
+    LIFE_GROWTH("日常", 0xFF64748B, 0x1464748B, 240f);
 
     companion object {
         fun fromRaw(raw: String?): KnowledgeDomain {
             if (raw.isNullOrBlank()) return LIFE_GROWTH
+            val cleaned = raw.trim()
+            if (cleaned == "生活") return LIFE_GROWTH
             return entries.firstOrNull {
-                it.name.equals(raw.trim(), ignoreCase = true) ||
-                    it.displayName == raw.trim()
+                it.name.equals(cleaned, ignoreCase = true) ||
+                    it.displayName == cleaned
             } ?: LIFE_GROWTH
         }
     }
@@ -272,6 +337,16 @@ data class ConnectionTestResult(
     val message: String
 )
 
+@Serializable
+data class ManualEdgeOverride(
+    val fromKey: String,
+    val toKey: String,
+    val removed: Boolean = false
+) {
+    fun matches(a: String, b: String): Boolean =
+        (fromKey == a && toKey == b) || (fromKey == b && toKey == a)
+}
+
 data class GuardSettings(
     val guardEnabled: Boolean = true,
     val pausedUntilEpochMs: Long = 0L,
@@ -285,6 +360,7 @@ data class GuardSettings(
         BlockCategory.CLICKBAIT_SENSATIONAL,
         BlockCategory.LOW_EFFORT_SLOP
     ),
+    val enabledApps: Set<SupportedApp> = SupportedApp.defaultEnabled,
     val customRulesText: String = "",
     val customSystemPrompt: String = "",
     val blurIntensity: BlurIntensity = BlurIntensity.STANDARD,
@@ -292,7 +368,8 @@ data class GuardSettings(
     val hapticsEnabled: Boolean = true,
     val floatingPillEnabled: Boolean = true,
     val autoExitBlockedVideo: Boolean = true,
-    val minWatchRecordSeconds: Int = 15,
+    val gentleDriftReminderEnabled: Boolean = true,
+    val minWatchRecordSeconds: Int = 10,
     val apiPreset: ApiProviderPreset = ApiProviderPreset.DEEPSEEK,
     val apiBaseUrl: String = ApiProviderPreset.DEEPSEEK.defaultBaseUrl,
     val apiKey: String = "",
@@ -301,7 +378,8 @@ data class GuardSettings(
     val showBlockedOrbitDust: Boolean = true,
     val debugModeEnabled: Boolean = false,
     val pillYFraction: Float = 0.28f,
-    val pillOnRight: Boolean = true
+    val pillOnRight: Boolean = true,
+    val manualEdgeOverrides: List<ManualEdgeOverride> = emptyList()
 ) {
     val hasValidApiConfig: Boolean
         get() = apiKey.isNotBlank() && apiBaseUrl.isNotBlank() && apiModel.isNotBlank()

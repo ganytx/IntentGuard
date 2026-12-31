@@ -69,6 +69,7 @@ import com.intentguard.app.data.model.DefaultPrompts
 import com.intentguard.app.data.model.GuardEventAction
 import com.intentguard.app.data.model.GuardSettings
 import com.intentguard.app.data.model.KnowledgeDomain
+import com.intentguard.app.data.model.SupportedApp
 import com.intentguard.app.data.model.VerdictSource
 import com.intentguard.app.overlay.Haptics
 import com.intentguard.app.ui.MainViewModel
@@ -90,6 +91,7 @@ import java.util.Date
 import java.util.Locale
 
 private enum class SettingsSheet {
+    GUARDED_APPS,
     FILTER_RULES,
     API_CONFIG,
     PROMPT_EDITOR,
@@ -179,9 +181,19 @@ fun SettingsAndLedgerScreen(
             )
         }
 
-        // Group 1: Core Engine (Filter Rules / Model API / System Prompt)
+        // Group 1: Core Engine (Guarded Apps / Filter Rules / Model API / System Prompt)
         item {
+            val enabledAppsSummary = settings.enabledApps
+                .sortedBy { it.ordinal }
+                .joinToString(" · ") { it.shortLabel }
+                .ifBlank { "未开启" }
             MacSurfaceCard(paddingVertical = 4.dp) {
+                SettingsDrillRow(
+                    title = "守护应用",
+                    value = enabledAppsSummary,
+                    onClick = { activeSheet = SettingsSheet.GUARDED_APPS }
+                )
+                HairlineDivider()
                 SettingsDrillRow(
                     title = "过滤规则",
                     value = "${settings.enabledCategories.size} 类",
@@ -226,15 +238,15 @@ fun SettingsAndLedgerScreen(
                         )
                     }
                     HairlineDivider(modifier = Modifier.padding(vertical = 10.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("长按解锁", fontSize = 16.sp, color = IntentColors.InkPrimary, modifier = Modifier.weight(1f))
-                        val durations = remember { listOf(1000L, 1200L, 1500L) }
-                        MacSegmentedControl(
-                            items = durations,
-                            selectedItem = if (settings.holdToUnveilMs in durations) settings.holdToUnveilMs else 1200L,
-                            labelProvider = { "${it / 1000.0}s" },
-                            onSelected = { viewModel.setHoldToUnveilMs(it) },
-                            modifier = Modifier.width(164.dp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("专注偏离温和提醒", fontSize = 16.sp, color = IntentColors.InkPrimary)
+                            Text("专注模式下偏离超 20 秒在悬浮窗旁轻提示", fontSize = 12.sp, color = IntentColors.InkSecondary)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        AppleSwitch(
+                            checked = settings.gentleDriftReminderEnabled,
+                            onCheckedChange = { viewModel.setGentleDriftReminderEnabled(it) }
                         )
                     }
                     HairlineDivider(modifier = Modifier.padding(vertical = 10.dp))
@@ -324,6 +336,12 @@ fun SettingsAndLedgerScreen(
     }
 
     when (activeSheet) {
+        SettingsSheet.GUARDED_APPS -> GuardedAppsSheet(
+            settings = settings,
+            onToggleApp = { app, enabled -> viewModel.toggleSupportedApp(app, enabled) },
+            onDismiss = { activeSheet = null }
+        )
+
         SettingsSheet.FILTER_RULES -> FilterRulesSheet(
             settings = settings,
             calibrationRules = calibrationRules,
@@ -420,6 +438,81 @@ private fun SettingsDrillRow(
             Spacer(Modifier.width(4.dp))
         }
         Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = Color(0xFFC7C7CC), modifier = Modifier.size(18.dp))
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GuardedAppsSheet(
+    settings: GuardSettings,
+    onToggleApp: (SupportedApp, Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val installedMap = remember {
+        SupportedApp.entries.associateWith { app ->
+            app.packages.any { pkg ->
+                try {
+                    context.packageManager.getPackageInfo(pkg, 0) != null
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = IntentColors.Canvas,
+        shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("守护应用", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = IntentColors.InkPrimary)
+            MacSurfaceCard(paddingVertical = 4.dp) {
+                SupportedApp.entries.forEachIndexed { idx, app ->
+                    val installed = installedMap[app] == true
+                    val subtitle = when (app) {
+                        SupportedApp.BILIBILI -> "首页推荐 · 播放页下方相关推荐 · 视频标签与链接沉淀"
+                        SupportedApp.ZHIHU -> "主页推荐与热榜过滤 · 问答详情页保持纯净阅读"
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(app.displayName, fontSize = 16.sp, color = IntentColors.InkPrimary)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (installed) "已安装" else "未安装",
+                                    fontSize = 11.5.sp,
+                                    color = if (installed) IntentColors.SwitchGreen else IntentColors.InkTertiary
+                                )
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            Text(subtitle, fontSize = 12.sp, color = IntentColors.InkSecondary)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        AppleSwitch(
+                            checked = app in settings.enabledApps,
+                            onCheckedChange = { onToggleApp(app, it) }
+                        )
+                    }
+                    if (idx < SupportedApp.entries.lastIndex) HairlineDivider()
+                }
+            }
+        }
     }
 }
 
@@ -786,9 +879,9 @@ private fun LedgerAndReportSheet(
                 }
                 HairlineDivider(modifier = Modifier.padding(vertical = 12.dp))
                 Row(modifier = Modifier.fillMaxWidth()) {
-                    StatCell("${pct(metrics.unveiled, metrics.blocked)}%", "长按解锁", Modifier.weight(1f))
                     StatCell("${pct(metrics.falsePos, metrics.blocked)}%", "误判放行", Modifier.weight(1f))
-                    StatCell(if (metrics.llmP50 > 0) "${metrics.llmP50}/${metrics.llmP95}ms" else "—", "P50/P95", Modifier.weight(1f))
+                    StatCell(if (metrics.llmP50 > 0) "${metrics.llmP50}ms" else "—", "LLM P50", Modifier.weight(1f))
+                    StatCell(if (metrics.llmP95 > 0) "${metrics.llmP95}ms" else "—", "LLM P95", Modifier.weight(1f))
                 }
             }
 

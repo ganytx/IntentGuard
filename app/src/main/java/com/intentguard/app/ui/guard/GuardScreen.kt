@@ -56,9 +56,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.intentguard.app.data.demo.DemoConstellationData
 import com.intentguard.app.data.model.BuiltInModes
 import com.intentguard.app.data.model.FocusModeProfile
 import com.intentguard.app.data.model.GuardEventAction
+import com.intentguard.app.data.model.KnowledgeDomain
+import com.intentguard.app.data.model.SupportedApp
 import com.intentguard.app.overlay.Haptics
 import com.intentguard.app.service.IntentAccessibilityService
 import com.intentguard.app.service.OverlayForegroundService
@@ -80,13 +83,15 @@ import java.util.UUID
 @Composable
 fun GuardScreen(
     viewModel: MainViewModel,
-    onOpenDebugInspector: () -> Unit
+    onOpenDebugInspector: () -> Unit,
+    onOpenConstellation: (KnowledgeDomain?) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val settings by viewModel.settings.collectAsState()
     val serviceStatus by viewModel.serviceStatus.collectAsState()
+    val realRecords by viewModel.realRecords.collectAsState()
     val recentEvents by viewModel.recentEvents.collectAsState()
 
     var hasOverlayPerm by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
@@ -127,6 +132,10 @@ fun GuardScreen(
     }
     val todayBlocked = remember(recentEvents, todayStart) {
         recentEvents.count { it.createdAt >= todayStart && it.action == GuardEventAction.BLOCKED_SKIPPED.name }
+    }
+    val usingDemoRecords = settings.showDemoConstellation && realRecords.isEmpty()
+    val displayRecords = remember(realRecords, usingDemoRecords) {
+        if (usingDemoRecords) DemoConstellationData.sampleRecords(System.currentTimeMillis()) else realRecords
     }
 
     LazyColumn(
@@ -213,10 +222,14 @@ fun GuardScreen(
                 isPaused -> "已暂停"
                 else -> "运行中"
             }
+            val enabledAppsLabel = settings.enabledApps
+                .sortedBy { it.ordinal }
+                .joinToString(" · ") { it.shortLabel }
+                .ifBlank { "未选应用" }
             val statusSubtitle = when {
-                !settings.guardEnabled -> settings.activeMode.name
+                !settings.guardEnabled -> "${settings.activeMode.name} · $enabledAppsLabel"
                 isPaused -> "已临时放行"
-                serviceStatus.isConnected -> "${settings.activeMode.name} · 今日过滤 $todayBlocked 条"
+                serviceStatus.isConnected -> "${settings.activeMode.name} · $enabledAppsLabel · 今日过滤 $todayBlocked 条"
                 else -> "等待无障碍服务"
             }
 
@@ -269,21 +282,37 @@ fun GuardScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     TactilePillButton(
-                        text = if (isPaused) "恢复过滤" else "暂停 15 分钟",
+                        text = if (isPaused) "恢复过滤" else "暂停 15m",
                         containerColor = IntentColors.SurfaceField,
                         contentColor = IntentColors.InkPrimary,
                         onClick = { if (isPaused) viewModel.resumeNow() else viewModel.pauseForMinutes(15) },
                         modifier = Modifier.weight(1f)
                     )
-                    TactilePillButton(
-                        text = "打开 B 站",
-                        containerColor = IntentColors.Accent,
-                        contentColor = Color.White,
-                        onClick = { launchBilibili(context) },
-                        modifier = Modifier.weight(1f)
-                    )
+                    val launchApps = settings.enabledApps.sortedBy { it.ordinal }
+                        .ifEmpty { listOf(SupportedApp.BILIBILI) }
+                    launchApps.forEachIndexed { idx, targetApp ->
+                        val isPrimary = launchApps.size == 1 || idx == 0
+                        TactilePillButton(
+                            text = targetApp.shortLabel,
+                            containerColor = if (isPrimary) IntentColors.Accent else IntentColors.AccentSoft,
+                            contentColor = if (isPrimary) Color.White else IntentColors.Accent,
+                            onClick = { launchSupportedApp(context, targetApp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
+        }
+
+        // Flighty × Opal Attention Time Visualization Card (visible immediately on Home!)
+        item {
+            AttentionTelemetryCard(
+                records = displayRecords,
+                events = recentEvents,
+                isDemoPreview = usingDemoRecords,
+                demoBlockedCount = DemoConstellationData.sampleBlockedDustCategories.size,
+                onOpenConstellation = onOpenConstellation
+            )
         }
 
         // Apple Focus-style 2-Column Symmetric Mode Grid
@@ -658,8 +687,8 @@ private fun FocusModeEditorSheet(
     }
 }
 
-private fun launchBilibili(context: Context) {
-    val candidates = listOf("tv.danmaku.bili", "com.bilibili.app.in", "tv.danmaku.bilibilihd", "com.bilibili.app.blue")
+private fun launchSupportedApp(context: Context, targetApp: SupportedApp) {
+    val candidates = listOf(targetApp.primaryPackage) + targetApp.packages.filter { it != targetApp.primaryPackage }
     val pm = context.packageManager
     for (pkg in candidates) {
         val intent = pm.getLaunchIntentForPackage(pkg)
@@ -669,7 +698,6 @@ private fun launchBilibili(context: Context) {
             return
         }
     }
-    // Secondary fallback via direct launcher intent in case OEM hides getLaunchIntentForPackage
     for (pkg in candidates) {
         try {
             val direct = Intent(Intent.ACTION_MAIN).apply {
@@ -684,7 +712,7 @@ private fun launchBilibili(context: Context) {
         } catch (_: Throwable) {
         }
     }
-    Toast.makeText(context, "未检测到哔哩哔哩", Toast.LENGTH_SHORT).show()
+    Toast.makeText(context, "未检测到${targetApp.displayName}", Toast.LENGTH_SHORT).show()
 }
 
 internal fun isBatteryOptimizationIgnored(context: Context): Boolean {

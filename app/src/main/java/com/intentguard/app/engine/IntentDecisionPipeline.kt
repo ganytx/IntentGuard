@@ -32,7 +32,7 @@ class IntentDecisionPipeline(
     private val db: IntentDatabase,
     private val llmBackend: InferenceBackend
 ) {
-    private val memoryCache = LruCache<String, CardVerdict>(400)
+    private val memoryCache = LruCache<String, CardVerdict>(1200)
     private val inFlightKeys = Collections.synchronizedSet(mutableSetOf<String>())
     private val sessionUnveiledKeys = Collections.synchronizedSet(mutableSetOf<String>())
     private val loggedKeys = Collections.synchronizedSet(mutableSetOf<String>())
@@ -56,11 +56,11 @@ class IntentDecisionPipeline(
     }
 
     /**
-     * 启动时将最近 400 条 SQLite 判定缓存预热至内存 LRU，保证冷启动后回滑依然 0.05ms 秒出遮罩。
+     * 启动时将最近 1000 条 SQLite 判定缓存预热至内存 LRU，保证冷启动后回滑依然 0.05ms 秒出遮罩。
      */
     suspend fun preloadMemoryCache() = withContext(Dispatchers.IO) {
         try {
-            val recent = db.verdictCacheDao().getRecent(400)
+            val recent = db.verdictCacheDao().getRecent(1000)
             for (row in recent) {
                 if (memoryCache.get(row.cacheKey) == null) {
                     memoryCache.put(

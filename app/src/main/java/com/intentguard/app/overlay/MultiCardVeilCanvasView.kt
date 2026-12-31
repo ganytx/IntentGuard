@@ -3,10 +3,13 @@ package com.intentguard.app.overlay
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
 import android.os.SystemClock
@@ -21,11 +24,11 @@ import com.intentguard.app.data.model.CardVerdict
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 净流 · 120Hz 刚体防抖瓷白遮罩画布（v4.0）：
- * - 几何与动效由 VeilMotionEngine 单刚体驱动：共享 World Y、无裁切高度重构、零过冲刹车、动静呼吸；
- * - 审美遵循克制的中性瓷白材质（#F5F6F8 + 0.5dp 极细内描边 + 精确贴合 B 站 6.5dp 卡片圆角，零外溢破坏栅格）；
- * - 彻底去除粗糙白色文字外发光（setShadowLayer），改用低对比度单行语义圆点 + 克制排版，
- *   并在滑动瞬间优先隐退文字层，消除视觉游标微颤感。
+ * 净流 · 120Hz 刚体防抖瓷白遮罩画布（v4.9）：
+ * - 全屏显示坐标系（TYPE_ACCESSIBILITY_OVERLAY，0px 原点偏移），彻底消除窗口切换与半屏弹窗导致的横纵向错位；
+ * - 几何与动效由 VeilMotionEngine 单刚体驱动：多锚点中位数步进、双裁剪域分离、低延迟相位补偿、零过冲刹车；
+ * - 瓷白哑光微梯度材质（#F8F9FB → #F3F5F8，零每帧堆分配 Matrix 复写）+ 8dp 贴合圆角 + 0.5dp 极细内描边，
+ *   有效压住高饱和标题党封面透底，同时保持极简、宁静的生产级质感。
  */
 class MultiCardVeilCanvasView(context: Context) : View(context) {
 
@@ -48,13 +51,22 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
 
     private val cardRect = RectF()
     private val borderRect = RectF()
-    private val barRect = RectF()
+    private val shaderMatrix = Matrix()
+
+    // Reusable unit-height neutral porcelain vertical gradient (zero per-frame allocation at 120Hz!)
+    private val ceramicGradient = LinearGradient(
+        0f, 0f, 0f, 1f,
+        Color.rgb(248, 249, 251),
+        Color.rgb(242, 244, 248),
+        Shader.TileMode.CLAMP
+    )
 
     private fun sp(value: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, dm)
 
     private val surfacePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
+        shader = ceramicGradient
     }
 
     private val hairlineBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -71,16 +83,6 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         letterSpacing = 0.015f
         textAlign = Paint.Align.LEFT
-    }
-
-    private val progressTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.rgb(218, 222, 228)
-    }
-
-    private val progressFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.rgb(0, 122, 255)
     }
 
     override fun onAttachedToWindow() {
@@ -106,6 +108,16 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
         }
     }
 
+    fun resetHeightMemory() {
+        synchronized(engineLock) {
+            motionEngine.resetHeightMemory()
+        }
+    }
+
+    fun hasKnownCanonicalHeight(cardKey: String): Boolean = synchronized(engineLock) {
+        motionEngine.hasKnownCanonicalHeight(cardKey)
+    }
+
     /**
      * 与追踪线程共享同一套标准高度表，保证裁切边缘卡片还原 100% 一致。
      */
@@ -117,7 +129,9 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
         cardKey: String,
         isTwoCol: Boolean,
         clipTop: Int,
-        clipBottom: Int
+        clipBottom: Int,
+        recyclerClipTop: Int = clipTop,
+        recyclerClipBottom: Int = clipBottom
     ): VeilMotionEngine.UnclippedRect {
         return synchronized(engineLock) {
             motionEngine.reconstructUnclippedBounds(
@@ -128,7 +142,9 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
                 cardKey = cardKey,
                 isTwoCol = isTwoCol,
                 clipTop = clipTop,
-                clipBottom = clipBottom
+                clipBottom = clipBottom,
+                recyclerClipTop = recyclerClipTop,
+                recyclerClipBottom = recyclerClipBottom
             )
         }
     }
@@ -157,18 +173,23 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
         viewportClipTop: Int,
         viewportClipBottom: Int,
         modeName: String = "",
-        allowIndividualCorrection: Boolean = true
+        allowIndividualCorrection: Boolean = true,
+        isActivelyScrolling: Boolean = false,
+        windowClipLeft: Int = 0,
+        windowClipRight: Int = 0
     ) {
         val now = SystemClock.uptimeMillis()
         blurIntensity = intensity
         activeModeName = modeName
         synchronized(engineLock) {
+            motionEngine.setHorizontalClip(windowClipLeft, windowClipRight)
             motionEngine.syncCardsAtomic(
                 newEntries = newEntries,
                 viewportClipTop = viewportClipTop,
                 viewportClipBottom = viewportClipBottom,
                 nowMs = now,
-                allowIndividualCorrection = allowIndividualCorrection
+                allowIndividualCorrection = allowIndividualCorrection,
+                isActivelyScrolling = isActivelyScrolling
             )
         }
         postInvalidateOnAnimation()
@@ -179,7 +200,10 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
         intensity: BlurIntensity,
         viewportClipTop: Int,
         viewportClipBottom: Int,
-        modeName: String = ""
+        modeName: String = "",
+        isActivelyScrolling: Boolean = false,
+        windowClipLeft: Int = 0,
+        windowClipRight: Int = 0
     ) {
         setFrameAtomic(
             newEntries = newEntries,
@@ -187,13 +211,13 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
             viewportClipTop = viewportClipTop,
             viewportClipBottom = viewportClipBottom,
             modeName = modeName,
-            allowIndividualCorrection = true
+            allowIndividualCorrection = true,
+            isActivelyScrolling = isActivelyScrolling,
+            windowClipLeft = windowClipLeft,
+            windowClipRight = windowClipRight
         )
     }
 
-    /**
-     * 与视觉光学中心对齐的紧凑长按热区（约 84dp × 34dp，占卡片面积 ~8%，其余 92% 为 100% 原生直滑透传）。
-     */
     fun computeCenterHoldRect(card: CardSnapshot): Rect {
         val cx = (card.boundsLeft + card.boundsRight) / 2f
         val cy = card.boundsTop + card.height * 0.48f
@@ -261,27 +285,32 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
         }
 
         val saveViewport = canvas.save()
+        val clipL = if (frame.clipRight > frame.clipLeft) (frame.clipLeft - offX).coerceAtLeast(0f) else 0f
+        val clipR = if (frame.clipRight > frame.clipLeft) (frame.clipRight - offX).coerceAtMost(width.toFloat()) else width.toFloat()
         if (frame.clipBottom > frame.clipTop) {
             canvas.clipRect(
-                0f,
+                clipL,
                 (frame.clipTop - offY).coerceAtLeast(0f),
-                width.toFloat(),
+                clipR,
                 (frame.clipBottom - offY).coerceAtMost(height.toFloat())
             )
+        } else if (clipR > clipL) {
+            canvas.clipRect(clipL, 0f, clipR, height.toFloat())
         }
 
-        // Exact card fit (+0.5dp subpixel anti-alias only) — preserves Bilibili's clean #F1F2F3 grid gutters!
+        // Exact card fit (+0.5dp anti-alias edge only) — preserves clean feed gutters!
         val fitPad = 0.5f * density
-        val radius = 6.5f * density
+        val radius = 8f * density
         val halfStroke = hairlineBorderPaint.strokeWidth * 0.5f
-        val dotRadius = 2.25f * density
+        val dotRadius = 2.4f * density
         val dotGap = 6f * density
         var needsNextFrame = frame.needsNextFrame
 
+        // Calibrated ceramic opacity: blocks distracting clickbait text cleanly without harsh pure-white slabs
         val baseSurfaceOpacity = when (blurIntensity) {
-            BlurIntensity.SOFT -> 0.78f
-            BlurIntensity.STANDARD -> 0.89f
-            BlurIntensity.DEEP -> 0.96f
+            BlurIntensity.SOFT -> 0.84f
+            BlurIntensity.STANDARD -> 0.945f
+            BlurIntensity.DEEP -> 0.985f
         }
 
         for (rc in frame.cards) {
@@ -291,7 +320,7 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
             val bottom = rc.bottom - offY + fitPad
             val w = right - left
             val h = bottom - top
-            if (w < 60f * density || h < 54f * density) continue
+            if (w < 60f * density || h < 50f * density) continue
 
             val holdProgress = holdProgressMap[rc.cardKey] ?: 0f
             val melt = (1f - holdProgress * 0.94f).coerceIn(0f, 1f)
@@ -308,31 +337,34 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
                 else -> 1f
             }
 
-            // 1. Calm neutral porcelain surface (#F5F6F8 — blends naturally with Bilibili's light feed)
+            // 1. Calm matte ceramic surface (#F8F9FB -> #F2F4F8 subtle top-to-bottom tone, zero heap allocs)
             cardRect.set(left, top, right, bottom)
-            val fillAlphaInt = (255f * baseSurfaceOpacity * surfaceAlpha).toInt().coerceIn(0, 255)
-            surfacePaint.color = Color.argb(fillAlphaInt, 245, 246, 248)
+            shaderMatrix.reset()
+            shaderMatrix.setScale(1f, h.coerceAtLeast(1f))
+            shaderMatrix.postTranslate(0f, top)
+            ceramicGradient.setLocalMatrix(shaderMatrix)
+            surfacePaint.alpha = (255f * baseSurfaceOpacity * surfaceAlpha).toInt().coerceIn(0, 255)
             canvas.drawRoundRect(cardRect, radius, radius, surfacePaint)
 
-            // 2. Whisper-thin architectural inner hairline (5.5% alpha max — crisp without "border cage")
-            val borderAlphaInt = (14f * rc.borderAlpha * melt).toInt().coerceIn(0, 255)
+            // 2. Whisper-thin architectural inner hairline (<= 4.7% alpha — crisp without border cage)
+            val borderAlphaInt = (12f * rc.borderAlpha * melt).toInt().coerceIn(0, 255)
             if (borderAlphaInt > 1) {
                 borderRect.set(left + halfStroke, top + halfStroke, right - halfStroke, bottom - halfStroke)
                 hairlineBorderPaint.color = Color.argb(borderAlphaInt, 15, 23, 42)
-                canvas.drawRoundRect(borderRect, (radius - halfStroke).coerceAtLeast(1f), (radius - halfStroke).coerceAtLeast(1f), hairlineBorderPaint)
+                canvas.drawRoundRect(
+                    borderRect,
+                    (radius - halfStroke).coerceAtLeast(1f),
+                    (radius - halfStroke).coerceAtLeast(1f),
+                    hairlineBorderPaint
+                )
             }
 
-            // 3. Restrained caption + subtle semantic dot (dissolves smoothly first during scrolling)
-            val effectiveLabelAlpha = if (holdProgress > 0.01f) {
-                (1f - holdProgress * 0.25f).coerceIn(0f, 1f)
-            } else {
-                (rc.labelAlpha * (0.86f + 0.14f * pulseWeight)).coerceIn(0f, 1f)
-            }
+            // 3. Restrained caption + subtle semantic dot
+            val effectiveLabelAlpha = (rc.labelAlpha * (0.86f + 0.14f * pulseWeight)).coerceIn(0f, 1f)
 
             if (effectiveLabelAlpha > 0.02f) {
                 val rawLabel = when {
-                    holdProgress > 0.02f -> "正在解锁"
-                    pulseWeight > 0.35f -> "长按解锁"
+                    pulseWeight > 0.35f -> "已过滤"
                     rc.verdict.category == BlockCategory.OFF_STUDY_INTENT &&
                         activeModeName.isNotBlank() &&
                         activeModeName != "常规过滤" &&
@@ -340,21 +372,22 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
                     else -> rc.verdict.category.displayName
                 }
 
-                val showDot = holdProgress <= 0.02f && pulseWeight <= 0.35f
+                val showDot = pulseWeight <= 0.35f
                 val dotSpace = if (showDot) (dotRadius * 2f + dotGap) else 0f
                 val maxLabelW = (w - 28f * density - dotSpace).coerceAtLeast(44f * density)
                 val labelText = TextUtils.ellipsize(rawLabel, labelPaint, maxLabelW, TextUtils.TruncateAt.END).toString()
                 val textW = labelPaint.measureText(labelText)
                 val totalW = dotSpace + textW
 
+                // Optically center label within the VISIBLE clipped portion of the card if tall enough,
+                // otherwise stick to card's true center so labels never slide weirdly against card edges.
                 val cx = cardRect.centerX()
-                // Optical center (48% of unclipped card height)
                 val cy = top + h * 0.48f
                 val startX = cx - totalW / 2f
 
                 if (showDot) {
                     val baseDotColor = mutedCategoryDotColor(rc.verdict.category)
-                    val dotAlpha = (178f * effectiveLabelAlpha).toInt().coerceIn(0, 255)
+                    val dotAlpha = (188f * effectiveLabelAlpha).toInt().coerceIn(0, 255)
                     dotPaint.color = Color.argb(
                         dotAlpha,
                         Color.red(baseDotColor),
@@ -364,25 +397,15 @@ class MultiCardVeilCanvasView(context: Context) : View(context) {
                     canvas.drawCircle(startX + dotRadius, cy, dotRadius, dotPaint)
                 }
 
-                val inkRgb = if (pulseWeight > 0.35f || holdProgress > 0.02f) {
-                    Color.rgb(55, 65, 81)
+                val inkRgb = if (pulseWeight > 0.35f) {
+                    Color.rgb(51, 65, 85)
                 } else {
-                    Color.rgb(107, 114, 128)
+                    Color.rgb(100, 116, 139)
                 }
                 val textAlphaInt = (255f * effectiveLabelAlpha).toInt().coerceIn(0, 255)
                 labelPaint.color = Color.argb(textAlphaInt, Color.red(inkRgb), Color.green(inkRgb), Color.blue(inkRgb))
                 val baseline = cy - (labelPaint.descent() + labelPaint.ascent()) / 2f
                 canvas.drawText(labelText, startX + dotSpace, baseline, labelPaint)
-
-                if (holdProgress > 0.01f) {
-                    val barW = 44f * density
-                    val barH = 2.5f * density
-                    val barTop = cy + 13f * density
-                    barRect.set(cx - barW / 2f, barTop, cx + barW / 2f, barTop + barH)
-                    canvas.drawRoundRect(barRect, barH / 2f, barH / 2f, progressTrackPaint)
-                    barRect.set(cx - barW / 2f, barTop, cx - barW / 2f + barW * holdProgress, barTop + barH)
-                    canvas.drawRoundRect(barRect, barH / 2f, barH / 2f, progressFillPaint)
-                }
             }
         }
 

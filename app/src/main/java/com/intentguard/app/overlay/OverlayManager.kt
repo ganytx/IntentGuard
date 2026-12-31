@@ -9,17 +9,12 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.hardware.display.DisplayManager
-import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
-import android.view.Display
 import android.view.Gravity
-import android.view.SurfaceControl
-import android.view.SurfaceControlViewHost
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -35,13 +30,13 @@ import com.intentguard.app.platform.AmbientStatusSurface
 import com.intentguard.app.service.ServiceStatusBus
 
 /**
- * 净流 · 全局悬浮层调度器（v2.9）：
- * 1. Android 14+ (API 34+) 使用官方 AccessibilityService.attachAccessibilityOverlayToWindow()
- *    + SurfaceControlViewHost 将磨砂遮罩画布直接挂载至 B 站窗口 Surface 层级，
- *    并通过 AttachedSurfaceControl.setTouchableRegion(空区域) 实现 100% 硬件级触摸透传；
- * 2. 仅在每张卡片右下角「长按查看」胶囊处放置极小触摸热区（<7% 面积），
- *    其余 93%+ 卡片面积 100% 原生 120Hz 跟手直滑 B 站，彻底告别「划不动 / 划时不动松手猛跳」；
- * 3. 提供无锁、零 Handler 排队的 120Hz 快速坐标直通接口供 BoundsSync 线程驱动。
+ * 净流 · 全局悬浮层调度器（v4.9）：
+ * 1. 遮罩画布使用全屏 Display 坐标系受信 TYPE_ACCESSIBILITY_OVERLAY（FLAG_NOT_TOUCHABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS），
+ *    与 AccessibilityNodeInfo.getBoundsInScreen() 严格 1:1 像素对齐，彻底根治 B 站竖屏简介弹窗/过渡动画中
+ *    attachAccessibilityOverlayToWindow 造成的 (-111px, -120px) 全局偏移与页面切换闪烁！
+ * 2. 100% 硬件级全屏触摸透传（零卡片触摸拦截热区），原 App 保持原生 120Hz 跟手滑动；
+ * 3. 悬浮胶囊与弹出菜单在无障碍连接时同样运行于受信无障碍图层且始终排在遮罩画布之上，永不被遮罩盖住；
+ * 4. 遮罩窗口在停用时以 View.GONE 静默保活，零窗口重建抖动，零后台绘制开销。
  */
 class OverlayManager(
     private val context: Context,
@@ -51,6 +46,7 @@ class OverlayManager(
     private val onSelectMode: (String) -> Unit,
     private val onTogglePause15m: () -> Unit,
     private val onToggleAutoExitBlocked: () -> Unit,
+    private val onToggleGentleDriftReminder: () -> Unit = {},
     private val onRequestRescan: () -> Unit,
     private val onPillPositionSaved: (yFraction: Float, onRight: Boolean) -> Unit
 ) : AmbientStatusSurface {
@@ -66,48 +62,46 @@ class OverlayManager(
     @Volatile
     private var veilCanvasView: MultiCardVeilCanvasView? = null
     private var veilCanvasWm: WindowManager? = null
+    @Volatile
     private var veilCanvasAdded: Boolean = false
-
-    // Android 14+ window-attached SurfaceControlViewHost state
-    private var attachedHost: SurfaceControlViewHost? = null
-    private var attachedSurfaceControl: SurfaceControl? = null
-    private var attachedWindowId: Int = -1
-    private var attachedWinW: Int = 0
-    private var attachedWinH: Int = 0
-
-    // Tiny corner touch targets ONLY over the bottom-right "长按查看" pills (<7% card area!)
-    private val pillTouchGuards = LinkedHashMap<String, Triple<CardTouchGuardView, WindowManager.LayoutParams, WindowManager>>()
 
     private var pillView: FloatingPillView? = null
     private var pillParams: WindowManager.LayoutParams? = null
+    private var pillOwnerWm: WindowManager? = null
     private var pillAddedToWm: Boolean = false
     private var pillDragStartX: Int = 0
     private var pillDragStartY: Int = 0
+
     private var popoverView: View? = null
+    private var popoverOwnerWm: WindowManager? = null
+
+    // Gentle side whisper reminder for 20s cross-app focus drift
+    private var driftWhisperView: View? = null
+    private var driftWhisperOwnerWm: WindowManager? = null
+    private val autoDismissWhisperRunnable = Runnable { hideFocusDriftReminderSync() }
 
     private var latestSettings: GuardSettings = GuardSettings()
     private var lastBlockedEntries: List<Pair<CardSnapshot, CardVerdict>> = emptyList()
     private var lastClipTop: Int = 0
     private var lastClipBottom: Int = 0
     private var inTargetApp: Boolean = false
-    private var pillGuardsPausedForScroll: Boolean = false
 
-    // Deduplicate pill Main-Thread posts during rapid tracking
     @Volatile private var lastPillSyncKey: String = ""
-
-    private val restorePillGuardsRunnable = Runnable {
-        pillGuardsPausedForScroll = false
-        syncPillTouchGuardsNow(lastBlockedEntries, lastClipTop, lastClipBottom)
-    }
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
 
     fun attachAccessibilityService(service: AccessibilityService?) {
         handler.post {
             if (a11yService !== service) {
-                clearAllVeilsSync()
+                detachVeilCanvasSync()
+                val hadPill = pillAddedToWm
+                if (hadPill) hidePill()
+                hidePopover()
                 a11yService = service
                 a11yWm = service?.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                if (hadPill && latestSettings.guardEnabled && latestSettings.floatingPillEnabled) {
+                    ensurePillAttached(animateIn = false)
+                }
             }
         }
     }
@@ -139,15 +133,16 @@ class OverlayManager(
         handler.post {
             latestSettings = settings
             inTargetApp = inTarget
-            if (!settings.guardEnabled || !settings.floatingPillEnabled || !canDrawOverlays()) {
+            val canAttachPill = a11yWm != null || canDrawOverlays()
+            if (!settings.guardEnabled || !settings.floatingPillEnabled || !canAttachPill) {
                 hidePill()
                 hidePopover()
-                if (!settings.guardEnabled || (!canDrawOverlays() && a11yWm == null)) {
+                if (!settings.guardEnabled || !canAttachPill) {
                     clearAllVeilsSync()
                 }
                 return@post
             }
-            ensurePillAttached()
+            ensurePillAttached(animateIn = !pillAddedToWm)
             pillView?.updateStatus(
                 paused = paused,
                 studyMode = study,
@@ -177,10 +172,127 @@ class OverlayManager(
 
     override fun hide() {
         handler.post {
-            clearAllVeilsSync()
+            detachVeilCanvasSync()
             hidePill()
             hidePopover()
+            hideFocusDriftReminderSync()
         }
+    }
+
+    /**
+     * 专注模式偏离 >20s 时的温和侧边纯文字轻提醒：
+     * 直接在悬浮胶囊旁滑出一行柔和文字（无卡片、无边框按钮干扰），6 秒后自动淡出，轻点可暂缓该应用 10 分钟。
+     */
+    fun showFocusDriftReminder(
+        modeName: String,
+        appLabel: String,
+        reason: String,
+        driftedSeconds: Int,
+        onSnoozeApp: () -> Unit
+    ) {
+        handler.post {
+            val targetWm = a11yWm ?: wm
+            val targetType = if (a11yWm != null) {
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            } else {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            }
+            if (a11yWm == null && !canDrawOverlays()) return@post
+
+            hideFocusDriftReminderSync()
+            val (screenW, screenH) = screenSizePx()
+            val hostCtx = a11yService ?: context
+            val pillW = viewWidthOrDefault()
+            val curPillParams = pillParams
+            val onRight = curPillParams?.let { (it.x + pillW / 2) >= screenW / 2 } ?: latestSettings.pillOnRight
+
+            val whisperText = if (modeName.isNotBlank()) {
+                "似乎偏离「$modeName」已 ${driftedSeconds}s"
+            } else {
+                "似乎偏离当前专注已 ${driftedSeconds}s"
+            }
+
+            val tv = TextView(hostCtx).apply {
+                text = whisperText
+                setTextColor(Color.rgb(30, 41, 59))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                fontFeatureSettings = "tnum"
+                isSingleLine = true
+                // Subtle soft white halo so plain text stays crisp over both light and dark apps without any card!
+                setShadowLayer(4.5f * density, 0f, 0.5f * density, Color.argb(235, 255, 255, 255))
+                setPadding(
+                    (6f * density).toInt(),
+                    (4f * density).toInt(),
+                    (6f * density).toInt(),
+                    (4f * density).toInt()
+                )
+                setOnClickListener {
+                    Haptics.tick(context)
+                    onSnoozeApp()
+                    hideFocusDriftReminderSync()
+                }
+            }
+
+            val pillY = curPillParams?.y ?: (screenH * latestSettings.pillYFraction).toInt().coerceAtLeast((56f * density).toInt())
+            val pillH = (pillView?.height ?: 0).takeIf { it > 0 } ?: (30f * density).toInt()
+            val yPos = (pillY + (pillH - (24f * density).toInt()) / 2).coerceIn(
+                (52f * density).toInt(),
+                (screenH - (84f * density).toInt()).coerceAtLeast((60f * density).toInt())
+            )
+            // Anchor right beside the floating pill's actual screen position (inner side, 8dp gap)
+            val gapPx = (8f * density).toInt()
+            val sideOffset = if (pillAddedToWm && curPillParams != null) {
+                if (onRight) {
+                    ((screenW - curPillParams.x) + gapPx).coerceIn(pillW + gapPx, screenW / 2)
+                } else {
+                    (curPillParams.x + pillW + gapPx).coerceIn(pillW + gapPx, screenW / 2)
+                }
+            } else {
+                (14f * density).toInt()
+            }
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                targetType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = if (onRight) (Gravity.TOP or Gravity.END) else (Gravity.TOP or Gravity.START)
+                x = sideOffset
+                y = yPos
+            }
+
+            val slideFrom = if (onRight) 14f * density else -14f * density
+            tv.alpha = 0f
+            tv.translationX = slideFrom
+            if (safeAdd(tv, params, targetWm)) {
+                driftWhisperView = tv
+                driftWhisperOwnerWm = targetWm
+                Haptics.tick(context)
+                tv.animate()
+                    .alpha(1f)
+                    .translationX(0f)
+                    .setDuration(240L)
+                    .setInterpolator(DecelerateInterpolator(1.6f))
+                    .start()
+                handler.removeCallbacks(autoDismissWhisperRunnable)
+                handler.postDelayed(autoDismissWhisperRunnable, 6000L)
+            }
+        }
+    }
+
+    fun hideFocusDriftReminder() {
+        handler.post { hideFocusDriftReminderSync() }
+    }
+
+    private fun hideFocusDriftReminderSync() {
+        handler.removeCallbacks(autoDismissWhisperRunnable)
+        driftWhisperView?.let { v -> safeRemove(v, driftWhisperOwnerWm ?: wm) }
+        driftWhisperView = null
+        driftWhisperOwnerWm = null
     }
 
     fun refreshBlurBitmaps() {
@@ -190,6 +302,13 @@ class OverlayManager(
     fun pulseCardHint(cardKey: String) {
         veilCanvasView?.pulseHint(cardKey)
     }
+
+    fun resetSceneHeightMemory() {
+        veilCanvasView?.resetHeightMemory()
+    }
+
+    fun hasKnownCanonicalHeight(cardKey: String): Boolean =
+        veilCanvasView?.hasKnownCanonicalHeight(cardKey) == true
 
     /**
      * 共享无裁切卡片高度重构器：供 VeilTrackThread 在追踪与合并阶段直接还原贴边卡片完整高度。
@@ -202,7 +321,9 @@ class OverlayManager(
         cardKey: String,
         isTwoCol: Boolean,
         clipTop: Int,
-        clipBottom: Int
+        clipBottom: Int,
+        recyclerClipTop: Int = clipTop,
+        recyclerClipBottom: Int = clipBottom
     ): VeilMotionEngine.UnclippedRect {
         val canvas = veilCanvasView
         if (canvas != null) {
@@ -214,19 +335,23 @@ class OverlayManager(
                 cardKey = cardKey,
                 isTwoCol = isTwoCol,
                 clipTop = clipTop,
-                clipBottom = clipBottom
+                clipBottom = clipBottom,
+                recyclerClipTop = recyclerClipTop,
+                recyclerClipBottom = recyclerClipBottom
             )
         }
         val rawW = (right - left).coerceAtLeast(0).toFloat()
         val rawH = (bottom - top).coerceAtLeast(0).toFloat()
-        val hasClip = clipBottom > clipTop + 80
-        val clippedTop = hasClip && top <= clipTop + 12
-        val clippedBottom = hasClip && bottom >= clipBottom - 12
+        val effTop = if (recyclerClipBottom > recyclerClipTop + 80) recyclerClipTop else clipTop
+        val effBottom = if (recyclerClipBottom > recyclerClipTop + 80) recyclerClipBottom else clipBottom
+        val hasClip = effBottom > effTop + 80
+        val clippedTop = hasClip && top <= effTop + 12
+        val clippedBottom = hasClip && bottom >= effBottom - 12
         val estH = if (isTwoCol) (rawW * 1.18f).coerceAtLeast(140f * density) else rawH
         return when {
-            clippedTop && !clippedBottom && rawH < estH - 8f ->
+            clippedTop && !clippedBottom && rawH < estH - 6f ->
                 VeilMotionEngine.UnclippedRect(left.toFloat(), bottom - estH, right.toFloat(), bottom.toFloat(), true, false)
-            clippedBottom && !clippedTop && rawH < estH - 8f ->
+            clippedBottom && !clippedTop && rawH < estH - 6f ->
                 VeilMotionEngine.UnclippedRect(left.toFloat(), top.toFloat(), right.toFloat(), top + estH, false, true)
             else ->
                 VeilMotionEngine.UnclippedRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), clippedTop, clippedBottom)
@@ -253,8 +378,23 @@ class OverlayManager(
     }
 
     /**
+     * 零延迟瞬清遮罩（用于页面跳转、切换 App、拉下通知栏）：
+     * 同步清空物理引擎并立即触发重绘，杜绝旧页面遮罩在过渡动画上残留 150ms！
+     */
+    fun hideVeilsImmediate() {
+        veilCanvasView?.clear()
+        handler.post {
+            lastBlockedEntries = emptyList()
+            veilCanvasView?.let { v ->
+                v.clear()
+                if (v.visibility != View.GONE) v.visibility = View.GONE
+            }
+        }
+    }
+
+    /**
      * 原子直推帧接口：可直接由 VeilTrackThread 调用，零主线程队列积压；
-     * 若画布已挂载则直接原子刷新，未挂载或窗口重建时自动补齐。
+     * 若画布已挂载且可见则直接原子刷新，未挂载或隐藏时自动补齐。
      */
     fun pushVeilFrameFast(
         blockedEntries: List<Pair<CardSnapshot, CardVerdict>>,
@@ -267,41 +407,30 @@ class OverlayManager(
         allowIndividualCorrection: Boolean = true
     ) {
         val canvas = veilCanvasView
-        val hostHealthy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && attachedHost != null) {
-            attachedWindowId == targetWindowId &&
-                attachedSurfaceControl?.isValid == true &&
-                (targetWindowBounds == null || (attachedWinW == targetWindowBounds.width() && attachedWinH == targetWindowBounds.height()))
-        } else {
-            veilCanvasWm != null
-        }
+        val (screenW, _) = screenSizePx()
+        val (winL, winR) = computeHorizontalWindowClip(targetWindowBounds, screenW)
 
-        if (canvas != null && veilCanvasAdded && hostHealthy && !settings.isCurrentlyPaused()) {
+        if (canvas != null && veilCanvasAdded && !settings.isCurrentlyPaused()) {
             latestSettings = settings
             lastBlockedEntries = blockedEntries
             lastClipTop = viewportClipTop
             lastClipBottom = viewportClipBottom
-            // Always update via setFrameAtomic even when empty so exiting cards dissolve smoothly instead of blinking!
+            if (blockedEntries.isNotEmpty() && canvas.visibility != View.VISIBLE) {
+                handler.post {
+                    veilCanvasView?.visibility = View.VISIBLE
+                }
+            }
             canvas.setFrameAtomic(
                 newEntries = blockedEntries,
                 intensity = settings.blurIntensity,
                 viewportClipTop = viewportClipTop,
                 viewportClipBottom = viewportClipBottom,
                 modeName = settings.activeMode.name,
-                allowIndividualCorrection = allowIndividualCorrection
+                allowIndividualCorrection = allowIndividualCorrection,
+                isActivelyScrolling = isActivelyScrolling,
+                windowClipLeft = winL,
+                windowClipRight = winR
             )
-            if (blockedEntries.isEmpty()) {
-                handler.post { removeAllPillTouchGuards() }
-                return
-            }
-            if (!isActivelyScrolling) {
-                handler.post {
-                    if (!latestSettings.autoExitBlockedVideo) {
-                        removeAllPillTouchGuards()
-                    } else if (!pillGuardsPausedForScroll && lastBlockedEntries.isNotEmpty()) {
-                        syncPillTouchGuardsNow(lastBlockedEntries, lastClipTop, lastClipBottom)
-                    }
-                }
-            }
             return
         }
         renderVeils(
@@ -315,18 +444,8 @@ class OverlayManager(
         )
     }
 
-    /**
-     * 滚动期间只暂时隐藏居中长按触控热区，视觉遮罩层保持紧贴附着，停稳 280ms 后再静默恢复。
-     */
     fun pausePillGuardsForScroll(durationMs: Long = 280L) {
-        handler.post {
-            if (!pillGuardsPausedForScroll) {
-                pillGuardsPausedForScroll = true
-                removeAllPillTouchGuards()
-            }
-            handler.removeCallbacks(restorePillGuardsRunnable)
-            handler.postDelayed(restorePillGuardsRunnable, durationMs)
-        }
+        // 100% hardware touch passthrough — no per-card touch guards exist anymore.
     }
 
     fun renderVeils(
@@ -349,76 +468,54 @@ class OverlayManager(
                 return@post
             }
 
+            val (screenW, _) = screenSizePx()
+            val (winL, winR) = computeHorizontalWindowClip(targetWindowBounds, screenW)
+
             if (blockedEntries.isEmpty()) {
-                // Keep SurfaceControlViewHost warm while in Bilibili to eliminate recreate flicker!
                 veilCanvasView?.setFrameAtomic(
                     newEntries = emptyList(),
                     intensity = settings.blurIntensity,
                     viewportClipTop = viewportClipTop,
                     viewportClipBottom = viewportClipBottom,
-                    modeName = settings.activeMode.name
+                    modeName = settings.activeMode.name,
+                    isActivelyScrolling = isActivelyScrolling,
+                    windowClipLeft = winL,
+                    windowClipRight = winR
                 )
-                removeAllPillTouchGuards()
                 return@post
             }
 
-            ensureVeilCanvasAttached(targetWindowId, targetWindowBounds)
-            veilCanvasView?.updateEntries(
-                newEntries = blockedEntries,
-                intensity = settings.blurIntensity,
-                viewportClipTop = viewportClipTop,
-                viewportClipBottom = viewportClipBottom,
-                modeName = settings.activeMode.name
-            )
-
-            if (isActivelyScrolling) {
-                if (!pillGuardsPausedForScroll) {
-                    pillGuardsPausedForScroll = true
-                    removeAllPillTouchGuards()
-                }
-                handler.removeCallbacks(restorePillGuardsRunnable)
-                handler.postDelayed(restorePillGuardsRunnable, 280L)
-            } else if (!pillGuardsPausedForScroll) {
-                syncPillTouchGuardsNow(blockedEntries, viewportClipTop, viewportClipBottom)
+            ensureVeilCanvasAttached()
+            veilCanvasView?.let { v ->
+                if (v.visibility != View.VISIBLE) v.visibility = View.VISIBLE
+                v.updateEntries(
+                    newEntries = blockedEntries,
+                    intensity = settings.blurIntensity,
+                    viewportClipTop = viewportClipTop,
+                    viewportClipBottom = viewportClipBottom,
+                    modeName = settings.activeMode.name,
+                    isActivelyScrolling = isActivelyScrolling,
+                    windowClipLeft = winL,
+                    windowClipRight = winR
+                )
             }
         }
     }
 
     fun clearAllVeils() {
-        handler.post { clearAllVeilsSync() }
+        hideVeilsImmediate()
     }
 
     private fun clearAllVeilsSync() {
-        handler.removeCallbacks(restorePillGuardsRunnable)
-        pillGuardsPausedForScroll = false
         lastBlockedEntries = emptyList()
-        detachVeilCanvasSync()
-        removeAllPillTouchGuards()
+        veilCanvasView?.let { v ->
+            v.clear()
+            if (v.visibility != View.GONE) v.visibility = View.GONE
+        }
     }
 
     private fun detachVeilCanvasSync() {
         veilCanvasView?.clear()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            attachedSurfaceControl?.let { sc ->
-                try {
-                    if (sc.isValid) {
-                        SurfaceControl.Transaction().reparent(sc, null).apply()
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-            attachedHost?.let { host ->
-                try {
-                    host.release()
-                } catch (_: Throwable) {
-                }
-            }
-            attachedSurfaceControl = null
-            attachedHost = null
-            attachedWindowId = -1
-            attachedWinW = 0
-            attachedWinH = 0
-        }
         veilCanvasWm?.let { ownerWm ->
             veilCanvasView?.let { v -> safeRemove(v, ownerWm) }
         }
@@ -427,62 +524,23 @@ class OverlayManager(
         veilCanvasAdded = false
     }
 
-    private fun ensureVeilCanvasAttached(targetWindowId: Int, targetWindowBounds: Rect?) {
-        val (screenW, screenH) = screenSizePx()
-        val winRect = targetWindowBounds?.takeIf { it.width() > 200 && it.height() > 200 }
-            ?: Rect(0, 0, screenW, screenH)
-
-        // Preferred API 34+ path: attachAccessibilityOverlayToWindow() via SurfaceControlViewHost!
-        val service = a11yService
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-            service != null &&
-            targetWindowId >= 0
-        ) {
-            if (veilCanvasAdded &&
-                attachedHost != null &&
-                attachedWindowId == targetWindowId &&
-                attachedWinW == winRect.width() &&
-                attachedWinH == winRect.height() &&
-                veilCanvasView != null
-            ) {
-                return
-            }
-
-            detachVeilCanvasSync()
-            try {
-                val dm = service.getSystemService(DisplayManager::class.java)
-                val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
-                if (display != null) {
-                    val host = SurfaceControlViewHost(service, display, Binder())
-                    val canvasView = MultiCardVeilCanvasView(service).apply {
-                        setWindowOrigin(winRect.left, winRect.top, explicit = true)
-                    }
-                    host.setView(canvasView, winRect.width(), winRect.height())
-                    val surfacePkg = host.surfacePackage
-                    val sc = surfacePkg?.surfaceControl
-                    if (sc != null && sc.isValid) {
-                        service.attachAccessibilityOverlayToWindow(targetWindowId, sc)
-                        SurfaceControl.Transaction().setVisibility(sc, true).apply()
-                        canvasView.enforceEmptyTouchableRegion()
-                        attachedHost = host
-                        attachedSurfaceControl = sc
-                        attachedWindowId = targetWindowId
-                        attachedWinW = winRect.width()
-                        attachedWinH = winRect.height()
-                        veilCanvasView = canvasView
-                        veilCanvasWm = null
-                        veilCanvasAdded = true
-                        return
-                    } else {
-                        host.release()
-                    }
-                }
-            } catch (_: Throwable) {
-                detachVeilCanvasSync()
-            }
+    private fun computeHorizontalWindowClip(bounds: Rect?, screenW: Int): Pair<Int, Int> {
+        if (bounds == null || screenW <= 0) return 0 to 0
+        // Only apply horizontal clip when target app is genuinely narrower than display (split-screen / freeform),
+        // NEVER on transient animation bounds that are almost full width!
+        val isSplitOrFreeform = bounds.width() in 260..(screenW * 0.90f).toInt()
+        return if (isSplitOrFreeform) {
+            bounds.left.coerceAtLeast(0) to bounds.right.coerceAtMost(screenW)
+        } else {
+            0 to 0
         }
+    }
 
-        // Clean fallback for API 26-33 or if window attachment unavailable: TYPE_ACCESSIBILITY_OVERLAY
+    /**
+     * 挂载全屏 Display 坐标系受信遮罩画布（零原点偏差 + 零窗口切换重建闪烁）。
+     * 若悬浮胶囊已提前挂载在同一 WindowManager，则同步将其提层至遮罩上方。
+     */
+    private fun ensureVeilCanvasAttached() {
         val targetWm = a11yWm ?: wm
         val targetType = if (a11yWm != null) {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
@@ -491,7 +549,7 @@ class OverlayManager(
         }
         val targetAlpha = if (a11yWm != null) 1.0f else 0.79f
 
-        if (veilCanvasAdded && veilCanvasView != null && veilCanvasWm === targetWm && attachedHost == null) return
+        if (veilCanvasAdded && veilCanvasView != null && veilCanvasWm === targetWm) return
         detachVeilCanvasSync()
 
         val canvasView = MultiCardVeilCanvasView(a11yService ?: context).apply {
@@ -503,163 +561,61 @@ class OverlayManager(
             targetType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
             alpha = targetAlpha
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                fitInsetsTypes = 0
             }
         }
         if (safeAdd(canvasView, params, targetWm)) {
             veilCanvasView = canvasView
             veilCanvasWm = targetWm
             veilCanvasAdded = true
+            // Guarantee FloatingPillView & Popover always remain ABOVE VeilCanvas in WindowManager z-order!
+            if (pillAddedToWm && pillOwnerWm === targetWm) {
+                reElevatePillAboveVeil()
+            }
         }
     }
 
-    /**
-     * 仅在每张卡片右下角「长按查看」胶囊处放置极小触摸热区（~86dp×34dp）：
-     * - 其余 93%+ 卡片面积零触摸拦截，手指在遮挡区域任意上下滑动都是 100% 原生 120Hz 跟手体验；
-     * - 长按右下角「长按查看」即可平滑融化磨砂并解锁该视频。
-     */
-    private fun syncPillTouchGuardsNow(
-        entries: List<Pair<CardSnapshot, CardVerdict>>,
-        clipTop: Int,
-        clipBottom: Int
-    ) {
-        val canvas = veilCanvasView
-        // When autoExitBlockedVideo is OFF, ZERO touch guards are attached (100% full native passthrough!)
-        if (canvas == null ||
-            !latestSettings.autoExitBlockedVideo ||
-            (!canDrawOverlays() && a11yWm == null) ||
-            latestSettings.isCurrentlyPaused()
-        ) {
-            removeAllPillTouchGuards()
-            return
+    private fun reElevatePillAboveVeil() {
+        val v = pillView ?: return
+        val p = pillParams ?: return
+        val owner = pillOwnerWm ?: return
+        safeRemove(v, owner)
+        if (!safeAdd(v, p, owner)) {
+            pillView = null
+            pillParams = null
+            pillOwnerWm = null
+            pillAddedToWm = false
         }
+    }
 
+    private fun ensurePillAttached(animateIn: Boolean = true) {
         val targetWm = a11yWm ?: wm
         val targetType = if (a11yWm != null) {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
         } else {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         }
-
-        val desiredKeys = HashSet<String>(entries.size)
-        for ((card, verdict) in entries) {
-            val pillRect = canvas.computeCenterHoldRect(card)
-            if (clipBottom > clipTop && (pillRect.bottom <= clipTop || pillRect.top >= clipBottom)) continue
-            val visTop = if (clipBottom > clipTop) pillRect.top.coerceAtLeast(clipTop) else pillRect.top
-            val visBottom = if (clipBottom > clipTop) pillRect.bottom.coerceAtMost(clipBottom) else pillRect.bottom
-            val w = pillRect.width()
-            val h = (visBottom - visTop).coerceAtLeast(0)
-            if (w < (44 * density).toInt() || h < (26 * density).toInt()) continue
-
-            desiredKeys.add(card.cardKey)
-            val adjX = pillRect.left
-            val adjY = visTop
-
-            val existing = pillTouchGuards[card.cardKey]
-            if (existing != null && existing.third === targetWm) {
-                val (view, params, ownerWm) = existing
-                view.updateMeta(card, verdict, latestSettings.holdToUnveilMs)
-                if (kotlin.math.abs(params.x - adjX) >= 4 ||
-                    kotlin.math.abs(params.y - adjY) >= 4 ||
-                    kotlin.math.abs(params.width - w) >= 4 ||
-                    kotlin.math.abs(params.height - h) >= 4
-                ) {
-                    params.x = adjX
-                    params.y = adjY
-                    params.width = w
-                    params.height = h
-                    safeUpdateLayout(view, params, ownerWm)
-                }
-            } else {
-                if (existing != null) removeSinglePillGuard(card.cardKey)
-                val guardView = CardTouchGuardView(
-                    context = a11yService ?: context,
-                    card = card,
-                    verdict = verdict,
-                    holdDurationMs = latestSettings.holdToUnveilMs,
-                    onTapBlocked = { key -> veilCanvasView?.pulseHint(key) },
-                    onHoldProgress = { key, progress -> veilCanvasView?.setHoldProgress(key, progress) },
-                    onUnveiled = { c, v ->
-                        removeSinglePillGuard(c.cardKey)
-                        val remaining = lastBlockedEntries.filter { it.first.cardKey != c.cardKey }
-                        lastBlockedEntries = remaining
-                        veilCanvasView?.updateEntries(
-                            remaining,
-                            latestSettings.blurIntensity,
-                            lastClipTop,
-                            lastClipBottom,
-                            latestSettings.activeMode.name
-                        )
-                        onUnveiled(c, v)
-                    },
-                    onDragStartFadeOut = {
-                        // Keep veils attached during scroll; just drop corner pill touch guard immediately
-                    },
-                    onSwipeRelease = { sx, sy, ex, ey, durMs ->
-                        pillGuardsPausedForScroll = true
-                        removeAllPillTouchGuards()
-                        handler.removeCallbacks(restorePillGuardsRunnable)
-                        handler.postDelayed({
-                            onScrollPassthrough(sx, sy, ex, ey, durMs)
-                        }, 36L)
-                        handler.postDelayed(restorePillGuardsRunnable, 680L)
-                    }
-                )
-                val params = WindowManager.LayoutParams(
-                    w,
-                    h,
-                    targetType,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    x = adjX
-                    y = adjY
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                    }
-                }
-                if (safeAdd(guardView, params, targetWm)) {
-                    pillTouchGuards[card.cardKey] = Triple(guardView, params, targetWm)
-                }
-            }
-        }
-
-        val toRemove = pillTouchGuards.keys.filter { it !in desiredKeys }
-        for (k in toRemove) {
-            removeSinglePillGuard(k)
-        }
-    }
-
-    private fun removeSinglePillGuard(key: String) {
-        pillTouchGuards.remove(key)?.let { (v, _, ownerWm) -> safeRemove(v, ownerWm) }
-    }
-
-    private fun removeAllPillTouchGuards() {
-        pillTouchGuards.values.forEach { (v, _, ownerWm) -> safeRemove(v, ownerWm) }
-        pillTouchGuards.clear()
-    }
-
-    private fun ensurePillAttached() {
-        if (pillAddedToWm && pillView != null) return
-        pillView?.let { safeRemove(it) }
-        pillView = null
-        pillParams = null
-        pillAddedToWm = false
+        if (pillAddedToWm && pillView != null && pillOwnerWm === targetWm) return
+        hidePill()
 
         val (screenW, screenH) = screenSizePx()
         val view = FloatingPillView(
-            context = context,
+            context = a11yService ?: context,
             onTap = { togglePopover() },
             onDragStart = {
+                hideFocusDriftReminderSync()
                 val p = pillParams
                 if (p != null) {
                     pillDragStartX = p.x
@@ -669,15 +625,17 @@ class OverlayManager(
             onDragDelta = { dx, dy ->
                 val p = pillParams ?: return@FloatingPillView
                 val v = pillView ?: return@FloatingPillView
+                val owner = pillOwnerWm ?: return@FloatingPillView
                 val maxX = (screenW - viewWidthOrDefault()).coerceAtLeast(0)
                 val minY = (48 * density).toInt()
                 val maxY = (screenH - (96 * density).toInt()).coerceAtLeast(minY + 100)
                 p.x = (pillDragStartX + dx.toInt()).coerceIn(0, maxX)
                 p.y = (pillDragStartY + dy.toInt()).coerceIn(minY, maxY)
-                safeUpdateLayout(v, p)
+                safeUpdateLayout(v, p, owner)
             },
             onDragEnd = { _, _ ->
                 val p = pillParams ?: return@FloatingPillView
+                val owner = pillOwnerWm ?: return@FloatingPillView
                 val onRight = (p.x + viewWidthOrDefault() / 2) >= screenW / 2
                 val targetX = if (onRight) {
                     (screenW - viewWidthOrDefault() - (10f * density).toInt()).coerceAtLeast(0)
@@ -690,7 +648,7 @@ class OverlayManager(
                     interpolator = OvershootInterpolator(1.04f)
                     addUpdateListener { anim ->
                         p.x = anim.animatedValue as Int
-                        pillView?.let { safeUpdateLayout(it, p) }
+                        pillView?.let { safeUpdateLayout(it, p, owner) }
                     }
                     start()
                 }
@@ -710,7 +668,7 @@ class OverlayManager(
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            targetType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
@@ -720,21 +678,26 @@ class OverlayManager(
             y = initialY
         }
 
-        view.alpha = 0f
-        view.scaleX = 0.88f
-        view.scaleY = 0.88f
-        if (safeAdd(view, params)) {
+        if (animateIn) {
+            view.alpha = 0f
+            view.scaleX = 0.88f
+            view.scaleY = 0.88f
+        }
+        if (safeAdd(view, params, targetWm)) {
             pillView = view
             pillParams = params
+            pillOwnerWm = targetWm
             pillAddedToWm = true
             ServiceStatusBus.update { it.copy(pillAttached = true, lastError = "") }
-            view.animate()
-                .alpha(1f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(200L)
-                .setInterpolator(OvershootInterpolator(1.25f))
-                .start()
+            if (animateIn) {
+                view.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(200L)
+                    .setInterpolator(OvershootInterpolator(1.25f))
+                    .start()
+            }
         }
     }
 
@@ -745,9 +708,10 @@ class OverlayManager(
 
     private fun hidePill() {
         lastPillSyncKey = ""
-        pillView?.let { safeRemove(it) }
+        pillView?.let { v -> safeRemove(v, pillOwnerWm ?: wm) }
         pillView = null
         pillParams = null
+        pillOwnerWm = null
         pillAddedToWm = false
         ServiceStatusBus.update { it.copy(pillAttached = false) }
     }
@@ -757,14 +721,21 @@ class OverlayManager(
     }
 
     private fun showPopover() {
-        if (!canDrawOverlays()) return
+        val targetWm = a11yWm ?: wm
+        val targetType = if (a11yWm != null) {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        }
+        if (a11yWm == null && !canDrawOverlays()) return
         hidePopover()
 
         val (screenW, screenH) = screenSizePx()
         val cardW = (screenW * 0.78f).toInt().coerceAtMost((284f * density).toInt())
         val status = ServiceStatusBus.status.value
+        val hostCtx = a11yService ?: context
 
-        val root = LinearLayout(context).apply {
+        val root = LinearLayout(hostCtx).apply {
             orientation = LinearLayout.VERTICAL
             elevation = 14f * density
             background = GradientDrawable().apply {
@@ -781,33 +752,34 @@ class OverlayManager(
             inTargetApp -> "${latestSettings.activeMode.name} · 识别 ${status.detectedCardsCount} · 遮挡 ${status.activeBlockedCount}"
             else -> "当前模式：${latestSettings.activeMode.name}"
         }
-        root.addView(TextView(context).apply {
+        root.addView(TextView(hostCtx).apply {
             text = statusText
             setTextColor(Color.rgb(110, 110, 115))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             fontFeatureSettings = "tnum"
             setPadding((16f * density).toInt(), (8f * density).toInt(), (16f * density).toInt(), (8f * density).toInt())
         })
-        root.addView(menuDivider())
+        root.addView(menuDivider(hostCtx))
 
         latestSettings.modes.take(5).forEach { mode ->
             val isCurrent = mode.id == latestSettings.activeModeId
             val label = if (isCurrent) "✓ ${mode.name}" else mode.name
-            root.addView(menuRow(label, highlight = isCurrent) {
+            root.addView(menuRow(hostCtx, label, highlight = isCurrent) {
                 Haptics.toggle(context)
                 onSelectMode(mode.id)
                 hidePopover()
             })
         }
-        root.addView(menuDivider())
+        root.addView(menuDivider(hostCtx))
 
-        root.addView(menuRow(if (latestSettings.isCurrentlyPaused()) "恢复过滤" else "暂停 15 分钟") {
+        root.addView(menuRow(hostCtx, if (latestSettings.isCurrentlyPaused()) "恢复过滤" else "暂停 15 分钟") {
             Haptics.toggle(context)
             onTogglePause15m()
             hidePopover()
         })
         root.addView(
             menuRow(
+                hostCtx = hostCtx,
                 label = if (latestSettings.autoExitBlockedVideo) "点开强制退出：开" else "点开强制退出：关",
                 highlight = latestSettings.autoExitBlockedVideo
             ) {
@@ -816,35 +788,46 @@ class OverlayManager(
                 hidePopover()
             }
         )
-        root.addView(menuRow("重新扫描屏幕") {
+        root.addView(
+            menuRow(
+                hostCtx = hostCtx,
+                label = if (latestSettings.gentleDriftReminderEnabled) "偏离温和提醒：开" else "偏离温和提醒：关",
+                highlight = latestSettings.gentleDriftReminderEnabled
+            ) {
+                Haptics.toggle(context)
+                onToggleGentleDriftReminder()
+                hidePopover()
+            }
+        )
+        root.addView(menuRow(hostCtx, "重新扫描屏幕") {
             Haptics.tick(context)
             onRequestRescan()
             hidePopover()
         })
 
         if (lastBlockedEntries.isNotEmpty()) {
-            root.addView(menuDivider())
-            val scroll = ScrollView(context).apply {
+            root.addView(menuDivider(hostCtx))
+            val scroll = ScrollView(hostCtx).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     (126f * density).toInt().coerceAtMost((lastBlockedEntries.size * 44f * density).toInt())
                 )
             }
-            val listCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            val listCol = LinearLayout(hostCtx).apply { orientation = LinearLayout.VERTICAL }
             lastBlockedEntries.take(5).forEach { (card, verdict) ->
-                val row = LinearLayout(context).apply {
+                val row = LinearLayout(hostCtx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding((16f * density).toInt(), (7f * density).toInt(), (16f * density).toInt(), (7f * density).toInt())
                 }
-                row.addView(TextView(context).apply {
+                row.addView(TextView(hostCtx).apply {
                     text = card.title
                     setTextColor(Color.rgb(28, 28, 30))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                     maxLines = 1
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 })
-                row.addView(TextView(context).apply {
+                row.addView(TextView(hostCtx).apply {
                     text = "放行"
                     setTextColor(Color.rgb(0, 122, 255))
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -852,7 +835,6 @@ class OverlayManager(
                     setPadding((12f * density).toInt(), 0, 0, 0)
                     setOnClickListener {
                         Haptics.unveilSuccess(context)
-                        removeSinglePillGuard(card.cardKey)
                         onCalibrateAllow(card, verdict)
                         hidePopover()
                     }
@@ -863,9 +845,9 @@ class OverlayManager(
             root.addView(scroll)
         }
 
-        root.addView(menuDivider())
+        root.addView(menuDivider(hostCtx))
         if (latestSettings.debugModeEnabled) {
-            root.addView(menuRow("打开调试检视器", highlight = true) {
+            root.addView(menuRow(hostCtx, "打开调试检视器", highlight = true) {
                 hidePopover()
                 context.startActivity(
                     Intent(context, MainActivity::class.java).apply {
@@ -875,7 +857,7 @@ class OverlayManager(
                 )
             })
         }
-        root.addView(menuRow("打开净流") {
+        root.addView(menuRow(hostCtx, "打开净流") {
             hidePopover()
             context.startActivity(
                 Intent(context, MainActivity::class.java).apply {
@@ -883,7 +865,7 @@ class OverlayManager(
                 }
             )
         })
-        root.addView(menuRow("收起菜单", muted = true) { hidePopover() })
+        root.addView(menuRow(hostCtx, "收起菜单", muted = true) { hidePopover() })
 
         val pillY = pillParams?.y ?: (screenH * 0.24f).toInt()
         val popoverY = if (pillY > screenH * 0.56f) {
@@ -895,7 +877,7 @@ class OverlayManager(
         val params = WindowManager.LayoutParams(
             cardW,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            targetType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
@@ -907,8 +889,9 @@ class OverlayManager(
         root.alpha = 0f
         root.scaleX = 0.96f
         root.scaleY = 0.96f
-        if (safeAdd(root, params)) {
+        if (safeAdd(root, params, targetWm)) {
             popoverView = root
+            popoverOwnerWm = targetWm
             root.animate()
                 .alpha(1f)
                 .scaleX(1f)
@@ -919,7 +902,7 @@ class OverlayManager(
         }
     }
 
-    private fun menuDivider(): View = View(context).apply {
+    private fun menuDivider(hostCtx: Context): View = View(hostCtx).apply {
         setBackgroundColor(Color.rgb(229, 229, 234))
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -928,11 +911,12 @@ class OverlayManager(
     }
 
     private fun menuRow(
+        hostCtx: Context,
         label: String,
         highlight: Boolean = false,
         muted: Boolean = false,
         onClick: () -> Unit
-    ): TextView = TextView(context).apply {
+    ): TextView = TextView(hostCtx).apply {
         text = label
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         setTextColor(
@@ -947,8 +931,9 @@ class OverlayManager(
     }
 
     private fun hidePopover() {
-        popoverView?.let { safeRemove(it) }
+        popoverView?.let { v -> safeRemove(v, popoverOwnerWm ?: wm) }
         popoverView = null
+        popoverOwnerWm = null
     }
 
     private fun safeAdd(view: View, params: WindowManager.LayoutParams, targetWm: WindowManager = wm): Boolean = try {

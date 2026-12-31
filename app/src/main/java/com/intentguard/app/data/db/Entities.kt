@@ -13,6 +13,7 @@ data class AttentionRecordEntity(
     val title: String,
     val author: String = "",
     val sourceApp: String = "手动记录",
+    val sourceUrl: String = "",
     val domain: String,
     val topicLabel: String,
     val tagsJson: String = "[]",

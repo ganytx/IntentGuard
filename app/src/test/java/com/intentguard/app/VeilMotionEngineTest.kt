@@ -259,4 +259,73 @@ class VeilMotionEngineTest {
             prevTop = top
         }
     }
+
+    @Test
+    fun separateRecyclerClipPreventsFalseHeightStretchBehindTranslucentHeader() {
+        val engine = VeilMotionEngine(density = 3.5f)
+        // Establish canonical 2-col height = 740px
+        engine.reconstructUnclippedBounds(
+            left = 24f, top = 900f, right = 620f, bottom = 1640f,
+            cardKey = "tall_2line", isTwoCol = true,
+            clipTop = 420, clipBottom = 2540,
+            recyclerClipTop = 260, recyclerClipBottom = 2540
+        )
+
+        // A shorter 1-line card (actual unclipped height = 650px) slides behind visual header clipTop=420
+        // at top=400..1050, which is STILL well below recyclerClipTop=260 -> NOT geometrically clipped!
+        val unclippedShort = engine.reconstructUnclippedBounds(
+            left = 652f, top = 400f, right = 1248f, bottom = 1050f,
+            cardKey = "short_1line", isTwoCol = true,
+            clipTop = 420, clipBottom = 2540,
+            recyclerClipTop = 260, recyclerClipBottom = 2540
+        )
+        assertFalse("Must NOT treat card as geometrically clipped when well inside RecyclerView bounds", unclippedShort.clippedTop)
+        assertEquals("Must preserve true 650px height instead of stretching to 740px", 650f, unclippedShort.height, 0.5f)
+        assertEquals(400f, unclippedShort.top, 0.5f)
+    }
+
+    @Test
+    fun activeScrollingIgnoresSmallPerCardIpcJitterAndPreservesRigidLockstep() {
+        val engine = VeilMotionEngine(density = 3.5f)
+        var t = 8000L
+        val a = card("a", 24, 600, 620, 1280)
+        val b = card("b", 652, 600, 1248, 1280)
+        engine.syncCardsAtomic(listOf(a to blockedVerdict("a"), b to blockedVerdict("b")), 400, 2500, nowMs = t)
+        t += 160L
+        engine.stepFrame(t)
+
+        // Scroll by +40px
+        t += 10L
+        engine.applyRigidStep(40f, 400, 2500, nowMs = t)
+
+        // Mid-scroll sync brings 7px noisy IPC offset on card B ONLY -> must be ignored while scrolling!
+        val aSynced = card("a", 24, 640, 620, 1320)
+        val bNoisy = card("b", 652, 647, 1248, 1327)
+        engine.syncCardsAtomic(
+            listOf(aSynced to blockedVerdict("a"), bNoisy to blockedVerdict("b")),
+            400, 2500, nowMs = t,
+            allowIndividualCorrection = true,
+            isActivelyScrolling = true
+        )
+        val frame = engine.stepFrame(t + 16L)
+        val ra = frame.cards.first { it.cardKey == "a" }
+        val rb = frame.cards.first { it.cardKey == "b" }
+        assertEquals("Side-by-side cards must remain locked at identical Y during active scroll", ra.top, rb.top, 0.1f)
+    }
+
+    @Test
+    fun resetHeightMemoryPreventsHomeFeedHeightsFromPollutingDetailPage() {
+        val engine = VeilMotionEngine(density = 3.5f)
+        engine.reconstructUnclippedBounds(
+            left = 24f, top = 700f, right = 620f, bottom = 1520f,
+            cardKey = "home_card", isTwoCol = true, clipTop = 400, clipBottom = 2500
+        )
+        assertTrue(engine.hasKnownCanonicalHeight("home_card"))
+        assertEquals(820f, engine.canonicalTwoColHeight(596f), 1f)
+
+        engine.resetHeightMemory()
+        assertFalse(engine.hasKnownCanonicalHeight("home_card"))
+        // Falls back cleanly to aspect estimate rather than stale 820px home-feed card height
+        assertTrue(engine.canonicalTwoColHeight(596f) < 720f)
+    }
 }
