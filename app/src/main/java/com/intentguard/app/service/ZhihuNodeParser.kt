@@ -149,11 +149,11 @@ object ZhihuNodeParser {
         collectTexts(root, texts, limit = 80)
 
         val chosenTitle = byIdTitle?.let { cleanToken(it) }
-            ?.takeIf { it.length >= 5 && !isNoiseToken(it) }
+            ?.takeIf { it.length >= 5 && !isNoiseToken(it) && !BilibiliNodeParser.isInvalidContentTitle(it) }
             ?: texts.map { cleanToken(it) }
-                .firstOrNull { (it.endsWith("？") || it.endsWith("?")) && it.length in 6..90 && !isNoiseToken(it) }
+                .firstOrNull { (it.endsWith("？") || it.endsWith("?")) && it.length in 6..90 && !isNoiseToken(it) && !BilibiliNodeParser.isInvalidContentTitle(it) }
             ?: texts.map { cleanToken(it) }
-                .firstOrNull { it.length in 8..90 && !isNoiseToken(it) && !isMetaSentence(it) }
+                .firstOrNull { it.length in 8..90 && !isNoiseToken(it) && !isMetaSentence(it) && !BilibiliNodeParser.isInvalidContentTitle(it) }
             ?: return null
 
         // Only attach a verified direct Zhihu question/article URL if present; never store fake search links

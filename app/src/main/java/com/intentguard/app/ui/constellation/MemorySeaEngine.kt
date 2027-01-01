@@ -88,6 +88,13 @@ data class Camera3D(
     val panY: Float = 0f
 )
 
+data class CameraFraming(
+    val idealDist: Float,
+    val minDist: Float,
+    val maxDist: Float,
+    val boundingRadius: Float
+)
+
 data class ProjectedStar(
     val screenX: Float,
     val screenY: Float,
@@ -165,7 +172,65 @@ object MemorySeaEngine {
     }
 
     private const val STRONG_EDGE_THRESHOLD = 0.60f
+    private const val RELAXED_EDGE_TARGET_DEGREE = 5
+    private const val RELAXED_EDGE_THRESHOLD = 0.08f
     private const val ISOLATED_RESCUE_THRESHOLD = 0.06f
+
+    private val NON_MERGEABLE_GENERIC_LABELS: Set<String> = setOf(
+        "日常", "日常随笔", "日常记录", "生活", "生活与成长", "生活日常", "其他", "综合",
+        "视频", "问答", "分享", "记录", "随笔", "杂谈", "推荐", "收藏", "学习", "知识",
+        "科技", "数码", "娱乐", "科普", "观察", "思考", "笔记", "阅读", "内容"
+    ) + KnowledgeDomain.entries.map { it.displayName }
+
+    fun isGenericTopicLabel(label: String): Boolean {
+        val clean = label.trim()
+        if (clean.length < 2) return true
+        if (clean in NON_MERGEABLE_GENERIC_LABELS) return true
+        if (clean.startsWith("日常") || clean.startsWith("其他") || clean.startsWith("综合")) return true
+        return false
+    }
+
+    /**
+     * 计算当前可见星群的三维包围球半径（已以质心为原点归一化）。
+     */
+    fun computeSceneBoundingRadius(stars: List<MemoryStar>): Float {
+        if (stars.isEmpty()) return 140f
+        if (stars.size == 1) return (stars.first().baseRadius * 8f).coerceIn(60f, 120f)
+        var cx = 0f; var cy = 0f; var cz = 0f
+        for (s in stars) {
+            cx += s.x; cy += s.y; cz += s.z
+        }
+        val inv = 1f / stars.size.toFloat()
+        cx *= inv; cy *= inv; cz *= inv
+        var maxR = 0f
+        for (s in stars) {
+            val d = sqrt((s.x - cx) * (s.x - cx) + (s.y - cy) * (s.y - cy) + (s.z - cz) * (s.z - cz)) + s.baseRadius * 2.5f
+            if (d > maxR) maxR = d
+        }
+        return maxR.coerceAtLeast(70f)
+    }
+
+    /**
+     * 根据当前星群真实三维范围与视口尺寸，自适应计算最佳初始视距及超宽缩放边界（可拉得足够近，也能缩得足够远）。
+     */
+    fun computeAdaptiveCameraFraming(
+        stars: List<MemoryStar>,
+        viewportW: Float,
+        viewportH: Float
+    ): CameraFraming {
+        val radius = computeSceneBoundingRadius(stars)
+        val minDim = minOf(viewportW, viewportH).coerceAtLeast(360f)
+        val idealDist = (radius * FOCAL_LENGTH / (minDim * 0.34f) + radius * 0.45f)
+            .coerceIn(240f, 3200f)
+        val minDist = 55f
+        val maxDist = max(7500f, idealDist * 8.5f)
+        return CameraFraming(
+            idealDist = idealDist,
+            minDist = minDist,
+            maxDist = maxDist,
+            boundingRadius = radius
+        )
+    }
 
     private val stopChars = (
         "的了是在和有就都也很不我你他她它们这那吗呢吧啊哦嗯呀嘛把被给让对从而且所以因为如果可是没有一个什么怎么这样那样的话时候还要会能去来到说做想觉得然后但是只是真的特别有点一直视频讲解教程合集"
@@ -356,18 +421,35 @@ object MemorySeaEngine {
             )
         }
 
-        // 0. Deduplicate repeated videos FIRST so the same video NEVER produces duplicate nodes!
-        val deduped = deduplicateRecords(records).sortedBy { it.latestTimestamp }
+        // 0. Filter out un-noted UI comment/reply junk & deduplicate repeated videos FIRST!
+        val validRecords = records.filter { rec ->
+            rec.userNote.isNotBlank() || !BilibiliNodeParser.isInvalidContentTitle(rec.title)
+        }
+        if (validRecords.isEmpty()) {
+            return MemorySeaScene(
+                stars = emptyList(),
+                edges = emptyList(),
+                clusterAnchors = emptyList(),
+                totalVideoCount = 0,
+                bigStarClusterIds = emptySet(),
+                tagCounts = emptyList()
+            )
+        }
+        val deduped = deduplicateRecords(validRecords).sortedBy { it.latestTimestamp }
 
-        // 1. Tag-first fine-grained clustering
+        // 1. Strict similarity clustering: NEVER lump generic "日常 / 生活 / 其他" items into one giant node!
         data class ClusterBucket(
             val id: String,
             val label: String,
             val domain: KnowledgeDomain,
+            val isGenericBucket: Boolean,
             val members: MutableList<DedupedVideo>,
             val tagSet: MutableSet<String>,
             val kwSet: MutableSet<String>
         )
+
+        fun specificTagsOf(tags: Collection<String>): List<String> =
+            tags.filter { !isGenericTopicLabel(it) }
 
         val clusters = mutableListOf<ClusterBucket>()
         val byDomainPrimaryTag = LinkedHashMap<String, ClusterBucket>()
@@ -376,25 +458,30 @@ object MemorySeaEngine {
         for (item in deduped) {
             item.mergedTags.forEach { t -> globalTagFreq[t] = (globalTagFreq[t] ?: 0) + 1 }
             val kw = extractKeywords(item.cleanTitle, item.mergedTags)
-            val directKey = "${item.domain.name}::${item.primaryTag}"
+            val primaryIsGeneric = isGenericTopicLabel(item.primaryTag)
+            val itemSpecificTags = specificTagsOf(item.mergedTags)
 
-            val directBucket = byDomainPrimaryTag[directKey]
-            if (directBucket != null) {
-                directBucket.members.add(item)
-                directBucket.tagSet.addAll(item.mergedTags)
-                directBucket.kwSet.addAll(kw)
-                continue
+            if (!primaryIsGeneric) {
+                val directKey = "${item.domain.name}::${item.primaryTag}"
+                val directBucket = byDomainPrimaryTag[directKey]
+                if (directBucket != null) {
+                    directBucket.members.add(item)
+                    directBucket.tagSet.addAll(item.mergedTags)
+                    directBucket.kwSet.addAll(kw)
+                    continue
+                }
             }
 
+            // Only merge into another cluster when genuinely similar (high title similarity or >=2 shared specific tags)
             val similarBucket = clusters.firstOrNull { bucket ->
-                if (bucket.domain != item.domain) return@firstOrNull false
+                if (bucket.isGenericBucket || bucket.domain != item.domain) return@firstOrNull false
                 val rep = bucket.members.first()
                 val titleSim = bigramSimilarity(item.cleanTitle, rep.cleanTitle)
-                val sharedFineTags = item.mergedTags.count { it in bucket.tagSet }
-                val tagJaccard = if (item.mergedTags.isNotEmpty() && bucket.tagSet.isNotEmpty()) {
-                    sharedFineTags.toFloat() / max(1, minOf(item.mergedTags.size, bucket.tagSet.size)).toFloat()
-                } else 0f
-                titleSim >= 0.36f || (sharedFineTags >= 2 && tagJaccard >= 0.55f)
+                val bucketSpec = specificTagsOf(bucket.tagSet)
+                val sharedSpec = itemSpecificTags.count { it in bucketSpec }
+                val specUnion = (itemSpecificTags.size + bucketSpec.size - sharedSpec).coerceAtLeast(1)
+                val specJaccard = sharedSpec.toFloat() / specUnion.toFloat()
+                titleSim >= 0.45f || (sharedSpec >= 2 && specJaccard >= 0.60f)
             }
 
             if (similarBucket != null) {
@@ -402,17 +489,55 @@ object MemorySeaEngine {
                 similarBucket.tagSet.addAll(item.mergedTags)
                 similarBucket.kwSet.addAll(kw)
             } else {
+                val bucketId = if (primaryIsGeneric) "single::${item.key}" else "${item.domain.name}::${item.primaryTag}"
                 val created = ClusterBucket(
-                    id = directKey,
+                    id = bucketId,
                     label = item.primaryTag,
                     domain = item.domain,
+                    isGenericBucket = primaryIsGeneric,
                     members = mutableListOf(item),
                     tagSet = item.mergedTags.toMutableSet(),
                     kwSet = kw.toMutableSet()
                 )
                 clusters.add(created)
-                byDomainPrimaryTag[directKey] = created
+                if (!primaryIsGeneric) {
+                    byDomainPrimaryTag[bucketId] = created
+                }
             }
+        }
+
+        fun hasHighClusterCohesion(bucket: ClusterBucket): Boolean {
+            if (bucket.isGenericBucket || isGenericTopicLabel(bucket.label)) return false
+            if (bucket.members.size <= BIG_STAR_THRESHOLD) return false
+            val sample = bucket.members.take(16)
+            val n = sample.size
+            if (n < 2) return false
+            var pairCount = 0
+            var titleSimSum = 0f
+            var sharedSpecPairCount = 0
+            var strongSpecPairCount = 0
+            for (i in 0 until n) {
+                val specA = specificTagsOf(sample[i].mergedTags)
+                val authorA = sample[i].primary.author.trim()
+                for (j in i + 1 until n) {
+                    pairCount++
+                    val ts = bigramSimilarity(sample[i].cleanTitle, sample[j].cleanTitle)
+                    titleSimSum += ts
+                    val specB = specificTagsOf(sample[j].mergedTags)
+                    val sharedSpec = specA.count { it in specB }
+                    val sameAuthor = authorA.length >= 2 && authorA.equals(sample[j].primary.author.trim(), ignoreCase = true)
+                    if (sharedSpec >= 1) sharedSpecPairCount++
+                    if (sharedSpec >= 2 || ts >= 0.14f || (sharedSpec >= 1 && sameAuthor)) {
+                        strongSpecPairCount++
+                    }
+                }
+            }
+            if (pairCount == 0) return false
+            val avgTitleSim = titleSimSum / pairCount.toFloat()
+            val sharedSpecRatio = sharedSpecPairCount.toFloat() / pairCount.toFloat()
+            val strongRatio = strongSpecPairCount.toFloat() / pairCount.toFloat()
+            // Must share the specific topic AND show genuine internal title/sub-tag/author cohesion!
+            return sharedSpecRatio >= 0.75f && (avgTitleSim >= 0.10f || strongRatio >= 0.55f)
         }
 
         // 2. 3D Fibonacci sphere layout for clusters
@@ -428,9 +553,9 @@ object MemorySeaEngine {
                 val ring = sqrt((1.0 - y * y).coerceAtLeast(0.0))
                 val phi = index * goldenStep + deterministicRand(bucket.id) * 0.6
                 val radius = if (totalClusters <= 3) {
-                    245.0 + deterministicRand("${bucket.id}_r") * 120.0
+                    148.0 + deterministicRand("${bucket.id}_r") * 72.0
                 } else {
-                    260.0 + deterministicRand("${bucket.id}_r") * 185.0
+                    162.0 + deterministicRand("${bucket.id}_r") * 112.0
                 }
                 Vec3(
                     x = (cos(phi) * ring * radius).toFloat(),
@@ -448,7 +573,7 @@ object MemorySeaEngine {
 
         for (bucket in clusters) {
             val center = clusterCenters[bucket.id] ?: Vec3(0f, 0f, 0f)
-            val isEligibleBigStar = bucket.members.size > BIG_STAR_THRESHOLD
+            val isEligibleBigStar = hasHighClusterCohesion(bucket)
             if (isEligibleBigStar) bigStarClusterIds.add(bucket.id)
 
             val isCollapsed = isEligibleBigStar && bucket.id !in expandedClusterIds
@@ -502,9 +627,9 @@ object MemorySeaEngine {
                 val nMembers = bucket.members.size
                 val isSingleClusterView = totalClusters == 1
                 val baseSpread = when {
-                    isSingleClusterView -> (195.0 + sqrt(nMembers.toDouble()) * 42.0).coerceAtMost(360.0)
-                    nMembers > BIG_STAR_THRESHOLD -> (170.0 + sqrt(nMembers.toDouble()) * 28.0).coerceAtMost(300.0)
-                    else -> (120.0 + sqrt(nMembers.toDouble()) * 26.0).coerceAtMost(225.0)
+                    isSingleClusterView -> (126.0 + sqrt(nMembers.toDouble()) * 28.0).coerceAtMost(225.0)
+                    nMembers > BIG_STAR_THRESHOLD -> (112.0 + sqrt(nMembers.toDouble()) * 20.0).coerceAtMost(195.0)
+                    else -> (78.0 + sqrt(nMembers.toDouble()) * 18.0).coerceAtMost(142.0)
                 }
 
                 bucket.members.forEachIndexed { idx, item ->
@@ -561,12 +686,13 @@ object MemorySeaEngine {
             }
         }
 
-        // 3.5. Spacious 3D pairwise minimum-distance repulsion
-        val spacedStars = relaxStarsIn3D(stars, singleClusterView = totalClusters == 1)
+        // 3.5. Build graph edges first so 3D spring relaxation can tighten connected edge lengths naturally!
+        val autoEdges = buildSimilarityEdges(stars)
+        val edges = applyManualEdgeOverrides(stars, autoEdges, manualEdgeOverrides)
 
-        // 4. Clean, strict-affinity graph edges + isolated-node rescue + user manual edge overrides!
-        val autoEdges = buildSimilarityEdges(spacedStars)
-        val edges = applyManualEdgeOverrides(spacedStars, autoEdges, manualEdgeOverrides)
+        // 4. Compact edge-aware 3D relaxation + re-center around (0,0,0) so orbit & adaptive framing always center on the visible stars!
+        val relaxedStars = relaxStarsIn3D(stars, edges, singleClusterView = totalClusters == 1)
+        val spacedStars = recenterStarsAroundOrigin(relaxedStars)
 
         val sortedTags = globalTagFreq.entries
             .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
@@ -582,27 +708,58 @@ object MemorySeaEngine {
         )
     }
 
-    private fun relaxStarsIn3D(stars: List<MemoryStar>, singleClusterView: Boolean): List<MemoryStar> {
+    private fun relaxStarsIn3D(
+        stars: List<MemoryStar>,
+        edges: List<MemoryEdge>,
+        singleClusterView: Boolean
+    ): List<MemoryStar> {
         if (stars.size < 2 || stars.size > 260) return stars
         val xs = FloatArray(stars.size) { stars[it].x }
         val ys = FloatArray(stars.size) { stars[it].y }
         val zs = FloatArray(stars.size) { stars[it].z }
-        val minSep = if (singleClusterView) 96f else 70f
+        val minSep = if (singleClusterView) 70f else 54f
 
-        repeat(18) {
+        val indexById = HashMap<String, Int>(stars.size * 2)
+        stars.forEachIndexed { idx, s -> indexById[s.id] = idx }
+        val edgePairs = edges.mapNotNull { e ->
+            val u = indexById[e.fromId] ?: return@mapNotNull null
+            val v = indexById[e.toId] ?: return@mapNotNull null
+            if (u == v) null else Triple(u, v, e.score)
+        }
+
+        repeat(20) {
+            // 1. Pull connected stars closer (stronger pull for strong/manual edges, gentle pull for relaxed edges)
+            for ((u, v, score) in edgePairs) {
+                val dx = xs[v] - xs[u]
+                val dy = ys[v] - ys[u]
+                val dz = zs[v] - zs[u]
+                val dist = sqrt(dx * dx + dy * dy + dz * dz)
+                val idealLen = (if (singleClusterView) 90f else 76f) + (stars[u].baseRadius + stars[v].baseRadius) * 2.1f
+                if (dist > idealLen && dist > 0.01f) {
+                    val pullGain = (0.07f + 0.11f * score.coerceIn(0f, 1f))
+                    val pull = (dist - idealLen) * pullGain
+                    val ux = dx / dist
+                    val uy = dy / dist
+                    val uz = dz / dist
+                    xs[u] += ux * pull; ys[u] += uy * pull; zs[u] += uz * pull
+                    xs[v] -= ux * pull; ys[v] -= uy * pull; zs[v] -= uz * pull
+                }
+            }
+
+            // 2. Pairwise minimum-distance repulsion keeps stars legible with zero overlap
             for (i in stars.indices) {
                 for (j in i + 1 until stars.size) {
                     var dx = xs[j] - xs[i]
                     var dy = ys[j] - ys[i]
                     var dz = zs[j] - zs[i]
                     var dist = sqrt(dx * dx + dy * dy + dz * dz)
-                    val targetSep = minSep + (stars[i].baseRadius + stars[j].baseRadius) * 2.4f
+                    val targetSep = minSep + (stars[i].baseRadius + stars[j].baseRadius) * 2.1f
                     if (dist < targetSep) {
                         if (dist < 0.01f) {
                             dx = 1f; dy = 0.7f; dz = 0.5f
                             dist = sqrt(dx * dx + dy * dy + dz * dz)
                         }
-                        val push = (targetSep - dist) * 0.36f
+                        val push = (targetSep - dist) * 0.38f
                         val ux = dx / dist
                         val uy = dy / dist
                         val uz = dz / dist
@@ -615,6 +772,24 @@ object MemorySeaEngine {
 
         return stars.mapIndexed { idx, s ->
             s.copy(x = xs[idx], y = ys[idx], z = zs[idx])
+        }
+    }
+
+    private fun recenterStarsAroundOrigin(stars: List<MemoryStar>): List<MemoryStar> {
+        if (stars.isEmpty()) return stars
+        var cx = 0f; var cy = 0f; var cz = 0f
+        for (s in stars) {
+            cx += s.x; cy += s.y; cz += s.z
+        }
+        val inv = 1f / stars.size.toFloat()
+        cx *= inv; cy *= inv; cz *= inv
+        return stars.map { s ->
+            s.copy(
+                x = s.x - cx,
+                y = s.y - cy,
+                z = s.z - cz,
+                clusterCenter = Vec3(s.clusterCenter.x - cx, s.clusterCenter.y - cy, s.clusterCenter.z - cz)
+            )
         }
     }
 
@@ -637,7 +812,7 @@ object MemorySeaEngine {
         val z2 = wy * sp + z1 * cp
 
         val depth = cam.dist + z2
-        val f = FOCAL_LENGTH / max(120f, depth)
+        val f = FOCAL_LENGTH / max(36f, depth)
         return ProjectedStar(
             screenX = viewportW * 0.5f + cam.panX + x1 * f,
             screenY = viewportH * 0.5f + cam.panY + y1 * f,
@@ -817,18 +992,65 @@ object MemorySeaEngine {
             )
         }
 
-        // Pass 2: Rescue ONLY completely isolated stars (degree == 0) with relaxed requirements
-        val rescueScanLimit = minOf(n, 220)
-        for (i in 0 until rescueScanLimit) {
+        // Pass 2: First 5 edges per star use relaxed matching (best-matching relevant neighbors first!)
+        val relaxedScanLimit = minOf(n, 220)
+        val relaxedCandidates = ArrayList<PairScore>()
+        for (i in 0 until relaxedScanLimit) {
+            for (j in i + 1 until relaxedScanLimit) {
+                val pk = (i.toLong() shl 20) or j.toLong()
+                if (pk in connectedPairs) continue
+                val (strong, relaxed, sameTopic) = computeAffinity(stars[i], stars[j])
+                if (relaxed >= RELAXED_EDGE_THRESHOLD) {
+                    relaxedCandidates.add(PairScore(i, j, strong, relaxed, sameTopic))
+                }
+            }
+        }
+        val sortedRelaxed = relaxedCandidates.sortedByDescending { it.relaxedScore }
+
+        // Pass 2a: Balanced relaxed fill where BOTH endpoints have < 5 edges
+        for (e in sortedRelaxed) {
+            if (degree[e.i] >= RELAXED_EDGE_TARGET_DEGREE || degree[e.j] >= RELAXED_EDGE_TARGET_DEGREE) continue
+            val pk = (minOf(e.i, e.j).toLong() shl 20) or maxOf(e.i, e.j).toLong()
+            if (!connectedPairs.add(pk)) continue
+            degree[e.i]++
+            degree[e.j]++
+            out.add(
+                MemoryEdge(
+                    fromId = stars[e.i].id,
+                    toId = stars[e.j].id,
+                    score = e.relaxedScore.coerceIn(0.16f, 0.58f),
+                    isSameTopic = e.sameTopic
+                )
+            )
+        }
+
+        // Pass 2b: Any star still having < 5 edges can connect to its strongest remaining relevant partners
+        for (e in sortedRelaxed) {
+            if (degree[e.i] >= RELAXED_EDGE_TARGET_DEGREE && degree[e.j] >= RELAXED_EDGE_TARGET_DEGREE) continue
+            val pk = (minOf(e.i, e.j).toLong() shl 20) or maxOf(e.i, e.j).toLong()
+            if (!connectedPairs.add(pk)) continue
+            degree[e.i]++
+            degree[e.j]++
+            out.add(
+                MemoryEdge(
+                    fromId = stars[e.i].id,
+                    toId = stars[e.j].id,
+                    score = e.relaxedScore.coerceIn(0.14f, 0.55f),
+                    isSameTopic = e.sameTopic
+                )
+            )
+        }
+
+        // Pass 2c: Final rescue for any still completely isolated star (degree == 0) down to ISOLATED_RESCUE_THRESHOLD
+        for (i in 0 until relaxedScanLimit) {
             if (degree[i] > 0) continue
             var bestJ = -1
             var bestRelaxed = ISOLATED_RESCUE_THRESHOLD
             var bestSameTopic = false
-            for (j in 0 until rescueScanLimit) {
+            for (j in 0 until relaxedScanLimit) {
                 if (i == j) continue
                 val (_, relaxed, sameTopic) = computeAffinity(stars[i], stars[j])
-                // Gentle tie-breaker prefers slightly less-crowded partners without blocking high-degree hubs
-                val adjusted = relaxed - degree[j] * 0.008f
+                val adjusted = relaxed - degree[j] * 0.005f
                 if (adjusted > bestRelaxed) {
                     bestRelaxed = adjusted
                     bestJ = j
@@ -844,7 +1066,7 @@ object MemorySeaEngine {
                         MemoryEdge(
                             fromId = stars[i].id,
                             toId = stars[bestJ].id,
-                            score = bestRelaxed.coerceIn(0.15f, 0.55f),
+                            score = bestRelaxed.coerceIn(0.12f, 0.50f),
                             isSameTopic = bestSameTopic
                         )
                     )

@@ -75,10 +75,10 @@ class OverlayManager(
     private var popoverView: View? = null
     private var popoverOwnerWm: WindowManager? = null
 
-    // Gentle side whisper reminder for 20s cross-app focus drift
-    private var driftWhisperView: View? = null
+    // Gentle side whisper reminder for 20s cross-app focus drift (stays visible until manually tapped to close)
+    private var driftWhisperView: TextView? = null
+    private var driftWhisperParams: WindowManager.LayoutParams? = null
     private var driftWhisperOwnerWm: WindowManager? = null
-    private val autoDismissWhisperRunnable = Runnable { hideFocusDriftReminderSync() }
 
     private var latestSettings: GuardSettings = GuardSettings()
     private var lastBlockedEntries: List<Pair<CardSnapshot, CardVerdict>> = emptyList()
@@ -181,7 +181,8 @@ class OverlayManager(
 
     /**
      * 专注模式偏离 >20s 时的温和侧边纯文字轻提醒：
-     * 直接在悬浮胶囊旁滑出一行柔和文字（无卡片、无边框按钮干扰），6 秒后自动淡出，轻点可暂缓该应用 10 分钟。
+     * 直接在悬浮胶囊旁滑出一行柔和文字（无卡片、无边框按钮干扰），不手动轻点关闭则会一直保持显示；
+     * 轻点关闭后暂缓当前应用 10 分钟。
      */
     fun showFocusDriftReminder(
         modeName: String,
@@ -199,18 +200,31 @@ class OverlayManager(
             }
             if (a11yWm == null && !canDrawOverlays()) return@post
 
+            val whisperText = if (modeName.isNotBlank()) {
+                "似乎偏离「$modeName」已 ${driftedSeconds}s  ×"
+            } else {
+                "似乎偏离当前专注已 ${driftedSeconds}s  ×"
+            }
+
+            // If already visible, update text and dismiss callback in-place without blinking!
+            val existing = driftWhisperView
+            if (existing != null && driftWhisperOwnerWm === targetWm) {
+                existing.text = whisperText
+                existing.setOnClickListener {
+                    Haptics.tick(context)
+                    onSnoozeApp()
+                    hideFocusDriftReminderSync()
+                }
+                repositionDriftWhisperBesidePill()
+                return@post
+            }
+
             hideFocusDriftReminderSync()
             val (screenW, screenH) = screenSizePx()
             val hostCtx = a11yService ?: context
             val pillW = viewWidthOrDefault()
             val curPillParams = pillParams
             val onRight = curPillParams?.let { (it.x + pillW / 2) >= screenW / 2 } ?: latestSettings.pillOnRight
-
-            val whisperText = if (modeName.isNotBlank()) {
-                "似乎偏离「$modeName」已 ${driftedSeconds}s"
-            } else {
-                "似乎偏离当前专注已 ${driftedSeconds}s"
-            }
 
             val tv = TextView(hostCtx).apply {
                 text = whisperText
@@ -270,6 +284,7 @@ class OverlayManager(
             tv.translationX = slideFrom
             if (safeAdd(tv, params, targetWm)) {
                 driftWhisperView = tv
+                driftWhisperParams = params
                 driftWhisperOwnerWm = targetWm
                 Haptics.tick(context)
                 tv.animate()
@@ -278,10 +293,36 @@ class OverlayManager(
                     .setDuration(240L)
                     .setInterpolator(DecelerateInterpolator(1.6f))
                     .start()
-                handler.removeCallbacks(autoDismissWhisperRunnable)
-                handler.postDelayed(autoDismissWhisperRunnable, 6000L)
             }
         }
+    }
+
+    private fun repositionDriftWhisperBesidePill() {
+        val tv = driftWhisperView ?: return
+        val wp = driftWhisperParams ?: return
+        val owner = driftWhisperOwnerWm ?: return
+        val (screenW, screenH) = screenSizePx()
+        val pillW = viewWidthOrDefault()
+        val curPillParams = pillParams
+        val onRight = curPillParams?.let { (it.x + pillW / 2) >= screenW / 2 } ?: latestSettings.pillOnRight
+        val pillY = curPillParams?.y ?: (screenH * latestSettings.pillYFraction).toInt().coerceAtLeast((56f * density).toInt())
+        val pillH = (pillView?.height ?: 0).takeIf { it > 0 } ?: (30f * density).toInt()
+        val gapPx = (8f * density).toInt()
+        wp.gravity = if (onRight) (Gravity.TOP or Gravity.END) else (Gravity.TOP or Gravity.START)
+        wp.x = if (pillAddedToWm && curPillParams != null) {
+            if (onRight) {
+                ((screenW - curPillParams.x) + gapPx).coerceIn(pillW + gapPx, screenW / 2)
+            } else {
+                (curPillParams.x + pillW + gapPx).coerceIn(pillW + gapPx, screenW / 2)
+            }
+        } else {
+            (14f * density).toInt()
+        }
+        wp.y = (pillY + (pillH - (24f * density).toInt()) / 2).coerceIn(
+            (52f * density).toInt(),
+            (screenH - (84f * density).toInt()).coerceAtLeast((60f * density).toInt())
+        )
+        safeUpdateLayout(tv, wp, owner)
     }
 
     fun hideFocusDriftReminder() {
@@ -289,9 +330,9 @@ class OverlayManager(
     }
 
     private fun hideFocusDriftReminderSync() {
-        handler.removeCallbacks(autoDismissWhisperRunnable)
         driftWhisperView?.let { v -> safeRemove(v, driftWhisperOwnerWm ?: wm) }
         driftWhisperView = null
+        driftWhisperParams = null
         driftWhisperOwnerWm = null
     }
 
@@ -615,7 +656,6 @@ class OverlayManager(
             context = a11yService ?: context,
             onTap = { togglePopover() },
             onDragStart = {
-                hideFocusDriftReminderSync()
                 val p = pillParams
                 if (p != null) {
                     pillDragStartX = p.x
@@ -632,6 +672,7 @@ class OverlayManager(
                 p.x = (pillDragStartX + dx.toInt()).coerceIn(0, maxX)
                 p.y = (pillDragStartY + dy.toInt()).coerceIn(minY, maxY)
                 safeUpdateLayout(v, p, owner)
+                repositionDriftWhisperBesidePill()
             },
             onDragEnd = { _, _ ->
                 val p = pillParams ?: return@FloatingPillView
@@ -649,6 +690,7 @@ class OverlayManager(
                     addUpdateListener { anim ->
                         p.x = anim.animatedValue as Int
                         pillView?.let { safeUpdateLayout(it, p, owner) }
+                        repositionDriftWhisperBesidePill()
                     }
                     start()
                 }

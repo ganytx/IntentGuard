@@ -89,7 +89,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -99,6 +98,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -143,13 +143,13 @@ enum class SeaInteractionMode(val label: String) {
     PAN("平移")
 }
 
-// Cohesive pale sky-blue light theme matching IntentGuard's Apple Blue & ice-mountain aesthetic
-private val MemorySkyCenter = Color(0xFFF6FAFF)
-private val MemorySkyMid = Color(0xFFEDF4FD)
-private val MemorySkyEdge = Color(0xFFE2EEFB)
-private val MemoryDepthFog = Color(0xFFCAD8EA)
-private val MemoryChromeBg = Color(0xF8F7FAFF)
-private val MemoryHairline = Color(0xFFCFDCEF)
+// Pure white architectural light theme for the 3D Memory Graph
+private val MemorySkyCenter = Color(0xFFFFFFFF)
+private val MemorySkyMid = Color(0xFFFFFFFF)
+private val MemorySkyEdge = Color(0xFFFFFFFF)
+private val MemoryDepthFog = Color(0xFFD5DAE3)
+private val MemoryChromeBg = Color(0xFFFFFFFF)
+private val MemoryHairline = Color(0xFFE5E7EB)
 
 /**
  * 净流 · 3D 记忆图谱（v5.1）：
@@ -1325,6 +1325,8 @@ private fun MemorySea3DCanvas(
     var velPitch by remember { mutableFloatStateOf(0f) }
     var velPanX by remember { mutableFloatStateOf(0f) }
     var velPanY by remember { mutableFloatStateOf(0f) }
+    var canvasWidthPx by remember { mutableFloatStateOf(0f) }
+    var canvasHeightPx by remember { mutableFloatStateOf(0f) }
 
     var lastInteractionMs by remember { mutableLongStateOf(0L) }
     var isPointerDown by remember { mutableStateOf(false) }
@@ -1335,9 +1337,21 @@ private fun MemorySea3DCanvas(
     var animTimeSec by remember { mutableFloatStateOf(0f) }
     var lastEmptyTapMs by remember { mutableLongStateOf(0L) }
 
+    val framing = remember(scene, canvasWidthPx, canvasHeightPx) {
+        MemorySeaEngine.computeAdaptiveCameraFraming(
+            stars = scene.stars,
+            viewportW = if (canvasWidthPx > 0f) canvasWidthPx else 1080f,
+            viewportH = if (canvasHeightPx > 0f) canvasHeightPx else 1600f
+        )
+    }
+    val starScopeKey = remember(scene.stars) {
+        scene.stars.map { it.id }.sorted().joinToString("|")
+    }
+
     val lastProjected = remember { HashMap<String, ProjectedStar>() }
     val latestScene = remember { mutableStateOf(scene) }.apply { value = scene }
     val latestCam = remember { mutableStateOf(cam) }.apply { value = cam }
+    val latestFraming = remember { mutableStateOf(framing) }.apply { value = framing }
     val latestMode = remember { mutableStateOf(interactionMode) }.apply { value = interactionMode }
     val latestPauseAuto = remember { mutableStateOf(pauseAutoOrbit) }.apply { value = pauseAutoOrbit }
 
@@ -1348,6 +1362,22 @@ private fun MemorySea3DCanvas(
             m.getOrPut(e.toId) { mutableSetOf() }.add(e.fromId)
         }
         m
+    }
+
+    // Automatically fit initial camera distance to the real 3D bounding sphere whenever the visible star set or layout changes
+    val canvasMeasured = canvasWidthPx > 0f && canvasHeightPx > 0f
+    LaunchedEffect(starScopeKey, canvasMeasured) {
+        if (canvasMeasured && scene.stars.isNotEmpty()) {
+            velYaw = 0f
+            velPitch = 0f
+            velPanX = 0f
+            velPanY = 0f
+            cam = cam.copy(
+                dist = framing.idealDist,
+                panX = 0f,
+                panY = 0f
+            )
+        }
     }
 
     LaunchedEffect(cam.dist) {
@@ -1361,7 +1391,7 @@ private fun MemorySea3DCanvas(
             velPanX = 0f
             velPanY = 0f
             dragOffsets.clear()
-            cam = Camera3D()
+            cam = Camera3D(dist = latestFraming.value.idealDist)
             lastInteractionMs = SystemClock.uptimeMillis()
         }
     }
@@ -1392,11 +1422,12 @@ private fun MemorySea3DCanvas(
                     .coerceIn(0f, 1f)
 
                 if (hasInertia) {
+                    val panLimit = max(2400f, latestFraming.value.idealDist * 2.5f)
                     cam = cam.copy(
                         yaw = cam.yaw + velYaw,
                         pitch = (cam.pitch + velPitch).coerceIn(-1.35f, 1.35f),
-                        panX = (cam.panX + velPanX).coerceIn(-1200f, 1200f),
-                        panY = (cam.panY + velPanY).coerceIn(-1200f, 1200f)
+                        panX = (cam.panX + velPanX).coerceIn(-panLimit, panLimit),
+                        panY = (cam.panY + velPanY).coerceIn(-panLimit, panLimit)
                     )
                     velYaw *= 0.91f
                     velPitch *= 0.91f
@@ -1437,6 +1468,10 @@ private fun MemorySea3DCanvas(
     Canvas(
         modifier = modifier
             .clipToBounds()
+            .onSizeChanged { sz ->
+                canvasWidthPx = sz.width.toFloat()
+                canvasHeightPx = sz.height.toFloat()
+            }
             .pointerInput(scene) {
                 val touchSlop = viewConfiguration.touchSlop
                 val edgeHitRadiusPx = 16.dp.toPx()
@@ -1487,11 +1522,13 @@ private fun MemorySea3DCanvas(
                                 if (zoomChange != 1f || panChange != Offset.Zero) {
                                     moved = true
                                     val c = latestCam.value
-                                    val nextDist = (c.dist / zoomChange).coerceIn(200f, 2600f)
+                                    val f = latestFraming.value
+                                    val panLimit = max(2400f, f.idealDist * 2.5f)
+                                    val nextDist = (c.dist / zoomChange).coerceIn(f.minDist, f.maxDist)
                                     cam = c.copy(
                                         dist = nextDist,
-                                        panX = (c.panX + panChange.x).coerceIn(-1200f, 1200f),
-                                        panY = (c.panY + panChange.y).coerceIn(-1200f, 1200f)
+                                        panX = (c.panX + panChange.x).coerceIn(-panLimit, panLimit),
+                                        panY = (c.panY + panChange.y).coerceIn(-panLimit, panLimit)
                                     )
                                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                                 }
@@ -1535,9 +1572,10 @@ private fun MemorySea3DCanvas(
                                         }
                                     } else if (latestMode.value == SeaInteractionMode.PAN) {
                                         val c = latestCam.value
+                                        val panLimit = max(2400f, latestFraming.value.idealDist * 2.5f)
                                         cam = c.copy(
-                                            panX = (c.panX + dx).coerceIn(-1200f, 1200f),
-                                            panY = (c.panY + dy).coerceIn(-1200f, 1200f)
+                                            panX = (c.panX + dx).coerceIn(-panLimit, panLimit),
+                                            panY = (c.panY + dy).coerceIn(-panLimit, panLimit)
                                         )
                                     } else {
                                         val c = latestCam.value
@@ -1598,7 +1636,7 @@ private fun MemorySea3DCanvas(
                                     velPanX = 0f
                                     velPanY = 0f
                                     dragOffsets.clear()
-                                    cam = Camera3D()
+                                    cam = Camera3D(dist = latestFraming.value.idealDist)
                                 } else {
                                     lastEmptyTapMs = nowTap
                                     onTapEmpty()
@@ -1614,18 +1652,8 @@ private fun MemorySea3DCanvas(
         val t = animTimeSec
         val curCam = cam
 
-        // 1. Clean Pale-Blue Radial Gradient Canvas (zero fake decorative background dots!)
-        drawRect(
-            brush = Brush.radialGradient(
-                colorStops = arrayOf(
-                    0.00f to MemorySkyCenter,
-                    0.52f to MemorySkyMid,
-                    1.00f to MemorySkyEdge
-                ),
-                center = Offset(w * 0.50f, h * 0.46f),
-                radius = max(w, h) * 0.80f
-            )
-        )
+        // 1. Clean Pure White Canvas (zero fake decorative background dots!)
+        drawRect(color = MemorySkyCenter)
 
         if (scene.stars.isEmpty()) return@Canvas
 
@@ -1747,9 +1775,9 @@ private fun MemorySea3DCanvas(
 
             val rawR = star.baseRadius * p.scaleFactor * 1.65f * (if (isSelected || isSearchHit) 1.22f else 1f)
             val drawR = if (star.isBigStar) {
-                rawR.coerceIn(10.dp.toPx(), 36.dp.toPx())
+                rawR.coerceIn(5.dp.toPx(), 54.dp.toPx())
             } else {
-                rawR.coerceIn(2.4.dp.toPx(), 18.dp.toPx())
+                rawR.coerceIn(1.4.dp.toPx(), 26.dp.toPx())
             }
 
             if (star.isBigStar) {
@@ -1866,9 +1894,9 @@ private fun MemorySea3DCanvas(
                 if (!hot && drawnCount >= budget) break
 
                 val drawR = if (star.isBigStar) {
-                    (star.baseRadius * p.scaleFactor * 1.65f).coerceIn(10.dp.toPx(), 36.dp.toPx())
+                    (star.baseRadius * p.scaleFactor * 1.65f).coerceIn(5.dp.toPx(), 54.dp.toPx())
                 } else {
-                    (star.baseRadius * p.scaleFactor * 1.65f).coerceIn(2.4.dp.toPx(), 18.dp.toPx())
+                    (star.baseRadius * p.scaleFactor * 1.65f).coerceIn(1.4.dp.toPx(), 26.dp.toPx())
                 }
                 val label = MemorySeaEngine.computeVisibleLabelText(
                     star = star,

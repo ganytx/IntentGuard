@@ -2253,7 +2253,6 @@ class IntentAccessibilityService : AccessibilityService() {
         if (pkg.isBlank()) return
         if (focusDriftMonitor.isExemptPackage(pkg)) {
             focusDriftMonitor.reset()
-            app.overlayManager?.hideFocusDriftReminder()
             return
         }
 

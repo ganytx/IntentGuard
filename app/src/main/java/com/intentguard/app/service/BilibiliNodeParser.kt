@@ -74,7 +74,13 @@ object BilibiliNodeParser {
         "^(?:刚刚|\\d+分钟前|\\d+小时前|\\d+天前|昨天\\s*\\d{1,2}:\\d{2}|前天\\s*\\d{1,2}:\\d{2}|\\d{1,2}-\\d{1,2}|\\d{4}-\\d{1,2}-\\d{1,2}|\\d{1,2}月\\d{1,2}日)(?:\\s+[\\u4e00-\\u9fa5]{2,8})?$"
     )
     private val commentEmoteRegex = Regex("\\[(?:笑哭|doge|脱单doge|藏狐|星星眼|吃瓜|捂脸|撇嘴|大哭|滑稽|偷笑|微笑|疑惑|生气|点赞|支持|酷|阴险|抓狂|裂开|思考|保佑|热词系列_[^\\]]+|tv_[^\\]]+)\\]")
-    private val replyCountRegex = Regex("^(?:共|展开|查看全部|相关回复共)\\s*\\d+\\s*条回复.*$")
+    private val replyCountRegex = Regex("^(?:共|展开|查看全部|查看|相关回复共|全部回复共)\\s*\\d+\\s*条?(?:回复|评论|回答).*$")
+    private val commentHeaderRegex = Regex(
+        "^(?:全部|热门|精选|最新|最热|相关)?\\s*(?:评论|回复|回答|讨论|弹幕|点赞|赞同|转发|收藏)(?:区|列表|详情)?(?:\\s*[（(【\\[]?\\s*[\\d.+万亿kK]+\\s*[）)】\\]]?|\\s*共?\\s*[\\d.+万亿kK]+\\s*条?.*)?$"
+    )
+    private val replyPrefixRegex = Regex(
+        "^(?:回复\\s*[@：:]|查看.*(?:回复|对话|评论)|展开.*(?:回复|评论)|收起.*(?:回复|评论)|相关回复.*|全部评论.*|热门评论.*|精选评论.*|共\\s*\\d+\\s*条(?:评论|回复|回答)).*$"
+    )
     private val upProfileDescRegex = Regex("^up主.*(粉丝|视频|空间页).*$", RegexOption.IGNORE_CASE)
     private val upPrefixOnlyRegex = Regex("^up主\\s*[^\\s，,。！？]{1,24}$", RegexOption.IGNORE_CASE)
     private val bvidStartRegex = Regex("^BV[0-9A-Za-z]{10}\\b.*", RegexOption.IGNORE_CASE)
@@ -86,13 +92,16 @@ object BilibiliNodeParser {
         "继续播放", "点击播放", "暂停播放", "重新播放", "下一集", "自动连播",
         "视频同款", "立即购买", "视频同款 立即购买", "去看看", "查看详情", "立即下载",
         "点击重试", "正在加载", "加载中", "后台播放", "听视频", "小窗播放", "投屏",
-        "打开App", "登录查看更多", "查看更多", "展开全部", "收起", "倍速", "清晰度"
+        "打开App", "登录查看更多", "查看更多", "展开全部", "收起", "倍速", "清晰度",
+        "相关回复", "全部回复", "热门评论", "全部评论", "精选评论", "评论详情", "评论区",
+        "查看对话", "展开更多回复", "收起回复", "按热度", "按时间", "相关评论"
     )
 
     private val invalidTitleSubstrings = listOf(
         "视频同款", "立即购买", "点击进入空间页", "未经作者授权", "禁止转载",
-        "发条友善的评论", "友善的评论", "点我发弹幕", "弹幕礼仪", "领券购买",
-        "点击屏幕继续", "继续播放", "打开哔哩哔哩", "开启小窗", "升级大会员", "开通大会员"
+        "发条友善的评论", "发一条友善的评论", "友善的评论", "点我发弹幕", "弹幕礼仪", "领券购买",
+        "点击屏幕继续", "继续播放", "打开哔哩哔哩", "开启小窗", "升级大会员", "开通大会员",
+        "相关回复共", "查看全部回复", "展开更多回复"
     )
 
     private val pureUiNoise = setOf(
@@ -139,6 +148,8 @@ object BilibiliNodeParser {
         if (cleaned.length < 4) return true
         if (cleaned in pureUiNoise || cleaned in invalidTitleExact) return true
         if (countRegex.matches(cleaned) || durationRegex.matches(cleaned) || isMetaSentence(cleaned)) return true
+        if (replyCountRegex.matches(cleaned) || commentHeaderRegex.matches(cleaned) || replyPrefixRegex.matches(cleaned)) return true
+        if (commentDateIpRegex.matches(cleaned)) return true
         if (upProfileDescRegex.matches(cleaned) || upPrefixOnlyRegex.matches(cleaned)) return true
         if (bvidStartRegex.matches(cleaned)) return true
         if (invalidTitleSubstrings.any { cleaned.contains(it, ignoreCase = true) }) return true

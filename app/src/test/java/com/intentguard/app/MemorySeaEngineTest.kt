@@ -428,4 +428,90 @@ class MemorySeaEngineTest {
         assertFalse(MemorySeaEngine.matchesSearchQuery(star, "红烧肉"))
         assertFalse(MemorySeaEngine.matchesSearchQuery(star, "   "))
     }
+
+    @Test
+    fun genericDailyRecordsNeverMergeIntoGiantDailyBigStarAndCommentJunkIsFiltered() {
+        val now = 1_767_200_000_000L
+        val genericDaily = listOf(
+            "今天去城郊公园散步晒太阳",
+            "周末整理书桌与收纳盒记录",
+            "雨夜听着雨声发呆的二十分钟",
+            "和老朋友在街角小店聊近况",
+            "买了一盆新的绿萝放窗台",
+            "早起坐地铁看到的清晨霞光",
+            "清理旧手机里积灰的相册",
+            "换季把厚外套从衣柜翻出来",
+            "傍晚在阳台修剪阳台的植物",
+            "周末去二手书店淘到两本旧书",
+            "尝试自己修理松动的椅子腿",
+            "下班路上偶遇一只橘猫蹭裤脚",
+            "重新布置卧室台灯和插线板",
+            "记录一次普通的周日大扫除"
+        ).mapIndexed { idx, title ->
+            AttentionRecordEntity(
+                id = 500L + idx,
+                title = title,
+                author = "路人$idx",
+                sourceApp = "Bilibili",
+                domain = "LIFE_GROWTH",
+                topicLabel = "日常",
+                tagsJson = "[\"日常\"]",
+                durationSeconds = 180,
+                createdAt = now - idx * 60_000L
+            )
+        }
+        val junk = listOf(
+            AttentionRecordEntity(id = 700, title = "评论（128）", sourceApp = "Bilibili", domain = "LIFE_GROWTH", topicLabel = "日常", durationSeconds = 120, createdAt = now),
+            AttentionRecordEntity(id = 701, title = "相关回复共12条", sourceApp = "Bilibili", domain = "LIFE_GROWTH", topicLabel = "日常", durationSeconds = 120, createdAt = now - 1000)
+        )
+
+        val scene = MemorySeaEngine.buildScene(genericDaily + junk)
+        assertEquals("Comment junk must be excluded from scene", genericDaily.size, scene.totalVideoCount)
+        assertTrue("Generic '日常' records must NEVER collapse into a Big Star", scene.stars.none { it.isBigStar })
+        assertEquals("All 14 distinct daily videos must remain individual stars", genericDaily.size, scene.stars.size)
+    }
+
+    @Test
+    fun firstFiveEdgesUseRelaxedConnectionsAndAdaptiveCameraFitsStarBounds() {
+        val now = 1_767_200_000_000L
+        // 7 distinct CS_ENGINEERING videos across different sub-topics -> relaxed pass connects up to 5 edges per node!
+        val csVaried = listOf(
+            "Git 分支管理与变基工作流",
+            "Docker 容器分层与构建缓存",
+            "Redis 持久化 RDB 与 AOF 原理",
+            "HTTP3 与 QUIC 传输协议解析",
+            "SQL 索引 B+ 树查询优化实战",
+            "Nginx 反向代理与负载均衡配置",
+            "LLVM 编译器前端词法分析入门"
+        ).mapIndexed { idx, title ->
+            AttentionRecordEntity(
+                id = 800L + idx,
+                title = title,
+                author = "开发者$idx",
+                sourceApp = "Bilibili",
+                domain = "CS_ENGINEERING",
+                topicLabel = "后端工具$idx",
+                tagsJson = "[\"后端工具$idx\"]",
+                durationSeconds = 360,
+                createdAt = now - idx * 30_000L
+            )
+        }
+        val scene = MemorySeaEngine.buildScene(csVaried)
+        val deg = HashMap<String, Int>()
+        for (e in scene.edges) {
+            deg[e.fromId] = (deg[e.fromId] ?: 0) + 1
+            deg[e.toId] = (deg[e.toId] ?: 0) + 1
+        }
+        for (s in scene.stars) {
+            val d = deg[s.id] ?: 0
+            assertTrue("Each star in 7-node domain should receive relaxed connections up to 5 (got $d)", d >= 4)
+        }
+
+        // Adaptive camera framing scales with star cloud size and allows ultra-close & ultra-far zoom
+        val smallFraming = MemorySeaEngine.computeAdaptiveCameraFraming(scene.stars.take(2), 1080f, 1800f)
+        val fullFraming = MemorySeaEngine.computeAdaptiveCameraFraming(scene.stars, 1080f, 1800f)
+        assertTrue("Full star cloud ideal distance (${fullFraming.idealDist}) should adapt to star spread", fullFraming.idealDist >= smallFraming.idealDist * 0.9f)
+        assertTrue("Must allow zooming very close (minDist=${fullFraming.minDist})", fullFraming.minDist <= 60f)
+        assertTrue("Must allow zooming very far out (maxDist=${fullFraming.maxDist})", fullFraming.maxDist >= 7500f)
+    }
 }

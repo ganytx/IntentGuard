@@ -5,6 +5,7 @@ import com.intentguard.app.service.BilibiliScene
 import com.intentguard.app.service.NodeRect
 import com.intentguard.app.service.UiNodeSnapshot
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -692,5 +693,27 @@ class BilibiliNodeParserTest {
         )
         val res = BilibiliNodeParser.extractDetailRecommendations(root, "历史讲座", 1272, 2800, density = 3.5f)
         assertTrue(res.items.isEmpty())
+    }
+
+    @Test
+    fun rejectsCommentHeadersAndRelatedRepliesFromMemoryTitles() {
+        val junkTitles = listOf(
+            "评论（123）",
+            "评论(1.2万)",
+            "评论 45",
+            "相关回复",
+            "相关回复共 18 条",
+            "全部回复",
+            "热门评论",
+            "精选评论",
+            "评论详情",
+            "查看全部 12 条回复",
+            "回复 @某同学：这个讲得真好",
+            "全部回答（36）"
+        )
+        for (junk in junkTitles) {
+            assertTrue("Expected '$junk' to be rejected as invalid content title", BilibiliNodeParser.isInvalidContentTitle(junk))
+        }
+        assertFalse("Real video title mentioning comments must still pass", BilibiliNodeParser.isInvalidContentTitle("为什么大家总喜欢在评论区争论这个问题？"))
     }
 }

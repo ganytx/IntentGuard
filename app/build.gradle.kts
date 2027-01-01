@@ -14,8 +14,8 @@ android {
         applicationId = "com.intentguard.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 33
-        versionName = "5.2.0"
+        versionCode = 35
+        versionName = "5.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
